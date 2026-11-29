@@ -1,0 +1,8 @@
+# Written by Claude Code when it loads the plugin from this folder
+.claude-plugin/types/
+
+# Editors and the system
+.DS_Store
+*.log
+*~
+*.swp

@@ -1,0 +1,126 @@
+{
+  "name": "usage-pilot",
+  "version": "1.0.0",
+  "description": "Use Claude more efficiently: live limits and cache timer, cost per reply, what each of your devices used, in-depth token and cost stats, keep-warm, preflight and auto effort, context breakdown and handoff to a fresh chat.",
+  "author": {
+    "name": "ichbinich"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/Schattiges/usage-pilot",
+  "repository": "https://github.com/Schattiges/usage-pilot",
+  "keywords": [
+    "tokens",
+    "usage",
+    "limits",
+    "cost",
+    "prompt cache",
+    "devices",
+    "sync",
+    "effort",
+    "handoff"
+  ],
+  "types": "./types/index.d.ts",
+  "network": {
+    "hosts": [
+      "api.github.com"
+    ]
+  },
+  "userConfig": {
+    "cacheTtl": {
+      "type": "string",
+      "title": "Prompt cache lifetime",
+      "description": "auto learns it from this chat's own requests (1h on most subscriptions, 5m on the API), then from your latest main-chat transcripts.",
+      "default": "auto",
+      "options": [
+        "auto",
+        "5m",
+        "1h"
+      ]
+    },
+    "keepWarm": {
+      "type": "boolean",
+      "title": "Keep the cache warm while idle",
+      "description": "Sends a tiny cache-read ping shortly before the cache would expire, so your next message does not re-write the whole context.",
+      "default": false
+    },
+    "keepWarmMinutes": {
+      "type": "number",
+      "title": "Keep warm for (minutes after you go idle)",
+      "description": "How long past the cache's own lifetime keep-warm keeps pinging before it gives up.",
+      "default": 60
+    },
+    "coolingAlert": {
+      "type": "boolean",
+      "title": "Warn before the cache cools",
+      "description": "A toast shortly before a big prompt cache expires while you are idle (10 min before for a 1h cache, 90 s for 5m). Off while keep-warm is on.",
+      "default": true
+    },
+    "preflight": {
+      "type": "string",
+      "title": "Preflight check",
+      "description": "prefix: prompts starting with ?? are checked first. always: every prompt you type. auto: no pane; a cheap model picks the effort for each prompt and it is applied to that turn. off: only the Preflight button and /preflight.",
+      "default": "prefix",
+      "options": [
+        "prefix",
+        "always",
+        "auto",
+        "off"
+      ]
+    },
+    "helperModel": {
+      "type": "string",
+      "title": "Model for preflight and auto effort",
+      "description": "A cheap model that rates effort, plans and rewrites your prompt.",
+      "default": "haiku"
+    },
+    "expensiveTurnUsd": {
+      "type": "number",
+      "title": "Warn when one turn costs more than (USD, API prices)",
+      "description": "0 turns the warning off.",
+      "default": 1
+    },
+    "dailyBudgetUsd": {
+      "type": "number",
+      "title": "Daily budget (USD, API prices)",
+      "description": "A bar in the stats pane and a warning when reached. With devices synced it counts all of them. 0 means no budget.",
+      "default": 0
+    },
+    "monthlyBudgetUsd": {
+      "type": "number",
+      "title": "Monthly budget (USD, API prices)",
+      "description": "A bar in the stats pane and a warning when reached. With devices synced it counts all of them. 0 means no budget.",
+      "default": 0
+    },
+    "handoffAtPercent": {
+      "type": "number",
+      "title": "Suggest a handoff when the context is this full (%)",
+      "description": "0 turns the suggestion off.",
+      "default": 60
+    },
+    "showBand": {
+      "type": "boolean",
+      "title": "Show the usage bar above the prompt",
+      "description": "Context, limits, cache timer and cost in one row (and the status line in a terminal).",
+      "default": true
+    },
+    "syncFolder": {
+      "type": "string",
+      "title": "Device sync: shared folder",
+      "description": "See what each of your devices used. A folder your cloud drive keeps in sync on every device (iCloud Drive, OneDrive, Dropbox, Google Drive, Syncthing), for example ~/OneDrive/usage-pilot. Each device writes one small file there: token counts, costs, model ids and its name. Empty turns it off.",
+      "default": ""
+    },
+    "syncToken": {
+      "type": "string",
+      "sensitive": true,
+      "title": "Device sync: GitHub token",
+      "description": "Instead of a folder: a GitHub token with the Gists permission (read and write). Your devices then meet in a private gist of that account, found again on each device from the token alone. Used when no folder is set.",
+      "default": ""
+    },
+    "deviceName": {
+      "type": "string",
+      "title": "This device's name",
+      "description": "How this device is named beside your others. Empty uses the computer's name.",
+      "default": ""
+    }
+  }
+}
