@@ -1,7 +1,7 @@
 {
   "name": "usage-pilot",
   "owner": {
-    "name": "ichbinich"
+    "name": "Schattiges"
   },
   "description": "Usage Pilot: use Claude more efficiently.",
   "plugins": [
