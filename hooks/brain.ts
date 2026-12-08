@@ -1,7 +1,7 @@
 // The prompts this mod sends, how it reads their answers, and the advice it gives.
 
-import type { Bloat, BloatItem, Devices, History, LimitSample, Live } from '../types'
-import { change, coldDur, dur, pct, shortDur, tok, usd, weekdayName, windowName } from './fmt'
+import type { Bloat, BloatItem, ContextParts, Devices, History, LimitSample, LimitWindow, Live } from '../types'
+import { change, coldDur, dur, monthProgress, pct, shortDur, tok, usd, weekdayName, windowName, windowShort } from './fmt'
 import { contextCost, ratesFor } from './pricing'
 
 export const PREFLIGHT_SYSTEM = `You review a prompt a person is about to send to Claude Code, an agentic coding assistant that reads and edits files, runs shell commands, searches code and the web, and can start subagents.
@@ -33,6 +33,24 @@ export type Analysis = {
 }
 
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+/** The reply's shape, for a model that takes one: the answer then parses whatever it holds. */
+export const ANALYSIS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['complexity', 'effort', 'effortReason', 'plan', 'steps', 'outputTokens', 'improved', 'questions', 'savings'],
+  properties: {
+    complexity: { type: 'string', enum: ['trivial', 'simple', 'moderate', 'complex', 'very complex'] },
+    effort: { type: 'string', enum: LEVELS },
+    effortReason: { type: 'string' },
+    plan: { type: 'array', items: { type: 'string' } },
+    steps: { type: 'integer' },
+    outputTokens: { type: 'integer' },
+    improved: { type: 'string' },
+    questions: { type: 'array', items: { type: 'string' } },
+    savings: { type: 'string' },
+  },
+} as const
 
 export function parseAnalysis(text: string): Analysis | undefined {
   const start = text.indexOf('{')
@@ -114,8 +132,10 @@ export function burnRate(samples: readonly LimitSample[], kind: string, now: num
   if (!last) return undefined
   const same = mine.filter(s => s.resetsAt === last.resetsAt)
   const first = same[0]
-  if (!first || last.t - first.t < 10 * 60_000) return undefined
-  const rate = ((last.pct - first.pct) / (last.t - first.t)) * 3_600_000
+  // The reading holds until the next one: time spent idle since counts toward the span, and slows the rate.
+  const span = Math.max(last.t, now) - (first?.t ?? 0)
+  if (!first || span < 10 * 60_000) return undefined
+  const rate = ((last.pct - first.pct) / span) * 3_600_000
 
   return rate > 0 ? rate : 0
 }
@@ -162,17 +182,12 @@ export function tips(live: Live, hist: History | null, now: number, devices: Dev
     )
   }
   for (const w of live.rateLimits) {
-    const resets = w.resetsAt ? Date.parse(w.resetsAt) : NaN
-    const left = Number.isFinite(resets) ? resets - now : undefined
-    const rate = burnRate(live.samples, w.kind, now)
-    if (rate && left !== undefined && rate > 0) {
-      const eta = ((100 - w.percentUsed) / rate) * 3_600_000
-      if (eta < left) {
-        out.push(
-          `**${windowName(w.kind)}: at this pace you hit 100% in ${dur(eta)}**, ${dur(left - eta)} before it resets. ` +
-            `Lower the effort, use a cheaper model for routine steps, or pause.`,
-        )
-      }
+    const short = runway(live.samples, w, now)
+    if (short) {
+      out.push(
+        `**${windowName(w.kind)}: at this pace you hit 100% in ${dur(short.etaMs)}**, ${dur(short.leftMs - short.etaMs)} before it resets. ` +
+          `Lower the effort, use a cheaper model for routine steps, or pause.`,
+      )
     } else if (w.percentUsed >= 80) {
       out.push(`**${windowName(w.kind)} is at ${w.percentUsed}%.** Save the expensive work for after it resets.`)
     }
@@ -349,8 +364,9 @@ export function cacheLine(live: Live, now: number): string {
         ? `Cache ${cache.isCooling ? 'cooling' : 'hot'}: ${shortDur(cache.leftMs)} left (${life})`
         : `Cache cold for ${coldDur(-cache.leftMs)}: the next message re-writes ${tok(ctx)} tokens, +${usd(cold - warm)} (${life})`
   const saved = cacheSavings(live)
+  const why = missCause(live.lastMiss?.causes)
   const misses = live.misses && live.misses.count > 0
-    ? ` · ${live.misses.count} cold start${live.misses.count === 1 ? '' : 's'}, +${usd(live.misses.usd)}`
+    ? ` · ${live.misses.count} cold start${live.misses.count === 1 ? '' : 's'}, +${usd(live.misses.usd)}${why ? ` (last: ${why})` : ''}`
     : ''
 
   return `${state}${saved >= 0.01 ? ` · saved ${usd(saved)} so far` : ''}${misses}.`
@@ -378,4 +394,189 @@ export function hitRate(b: { cacheRead: number; input: number; write5m: number; 
   const prompt = b.cacheRead + b.input + b.write5m + b.write1h
 
   return prompt > 0 ? b.cacheRead / prompt : undefined
+}
+
+// ------------------------------------------------------------ limits
+
+/**
+ * The windows as they stand at `now`: one whose reset time has passed reads as
+ * reset, at 0%, until a response brings the new window's reading.
+ */
+export function settleLimits(limits: readonly LimitWindow[], now: number): LimitWindow[] {
+  return limits.map(w => {
+    const resets = w.resetsAt ? Date.parse(w.resetsAt) : NaN
+    if (Number.isFinite(resets) && resets <= now) return { kind: w.kind, percentUsed: 0, isReset: true }
+
+    return w.resetsAt === undefined
+      ? { kind: w.kind, percentUsed: w.percentUsed, ...(w.isReset && w.percentUsed === 0 ? { isReset: true } : {}) }
+      : { kind: w.kind, percentUsed: w.percentUsed, resetsAt: w.resetsAt }
+  })
+}
+
+/** When a window reaches 100% at its burn rate, where that comes before its reset. */
+export function runway(
+  samples: readonly LimitSample[],
+  w: LimitWindow,
+  now: number,
+): { etaMs: number; leftMs: number; rate: number } | undefined {
+  const resets = w.resetsAt ? Date.parse(w.resetsAt) : NaN
+  const rate = burnRate(samples, w.kind, now)
+  if (!Number.isFinite(resets) || !rate || w.percentUsed >= 100) return undefined
+  const etaMs = ((100 - w.percentUsed) / rate) * 3_600_000
+  const leftMs = resets - now
+
+  return etaMs < leftMs ? { etaMs, leftMs, rate } : undefined
+}
+
+// ------------------------------------------------------------ why the cache missed
+
+const CAUSES: Record<string, string> = {
+  system_prompt_changed: 'the system prompt changed',
+  tools_changed: 'the tool list changed',
+  model_changed: 'the model was switched',
+  fast_mode_changed: 'fast mode was switched',
+  cache_scope_or_ttl_changed: 'the cache lifetime changed',
+  betas_changed: 'an API feature was switched',
+  effort_changed: 'the effort was changed',
+  thinking_mode_changed: 'the thinking setting changed',
+  thinking_display_changed: 'the thinking display changed',
+  auto_mode_changed: 'auto mode was switched',
+  overage_changed: 'usage moved to or from extra usage',
+  extra_body_changed: 'the request options changed',
+  defer_loading_changed: 'tools were loaded on demand',
+  messages_rewritten: 'the conversation was rewritten (a compaction or cleared tool results)',
+  ttl_expired_5m: 'it expired after 5 minutes idle',
+  ttl_expired_1h: 'it expired after an hour idle',
+  likely_server_side: 'it was dropped on the server side',
+}
+
+/** Why the cache missed, in words, from the causes Claude Code names; empty where it names none it knows. */
+export function missCause(causes: readonly string[] | undefined): string {
+  const known = (causes ?? []).map(c => CAUSES[c]).filter((c): c is string => c !== undefined)
+
+  return [...new Set(known)].slice(0, 2).join(' and ')
+}
+
+// ------------------------------------------------------------ one line
+
+/** The live figures in one line: the terminal's status line, and what /tokens answers. */
+export function statusText(live: Live, now: number): string {
+  const cache = cacheState(live, now)
+  const limits = live.rateLimits
+    .map(w => `${windowShort(w.kind)} ${w.isReset ? 'reset' : pct(w.percentUsed)}`)
+    .join(' · ')
+  const warm = live.isTurnRunning && cache.hasCache
+    ? 'hot'
+    : cache.isWarm
+      ? `${cache.isCooling ? 'cooling' : 'hot'} ${shortDur(cache.leftMs)}`
+      : cache.hasCache
+        ? `cold ${coldDur(-cache.leftMs)}`
+        : '–'
+
+  return `ctx ${pct(live.contextPercent)}${limits ? ' · ' + limits : ''} · cache ${warm} · ${usd(live.sessionUsd ?? live.ownUsd)}`
+}
+
+// ------------------------------------------------------------ the month
+
+/** Where the month's spend ends at its pace so far; undefined in the month's first two days. */
+export function monthForecast(spent: number, now: number): number | undefined {
+  const { days, elapsed } = monthProgress(now)
+  if (elapsed < 2 || spent <= 0) return undefined
+
+  return (spent / elapsed) * days
+}
+
+// ------------------------------------------------------------ the context as Claude Code counts it
+
+type BreakdownLike = {
+  categories: readonly { id?: string; name: string; tokens: number; kind: string }[]
+  totalTokens: number
+  rawMaxTokens: number
+  mcpTools: readonly { name: string; serverName: string; tokens: number; isLoaded: boolean }[]
+  memoryFiles: readonly { path: string; tokens: number }[]
+  skills?: { totalSkills: number; tokens: number }
+  autoCompactThreshold?: number
+}
+
+/** /context's own breakdown, cut to what the Context tab draws. */
+export function contextParts(b: BreakdownLike): ContextParts {
+  const servers = new Map<string, { name: string; tokens: number; tools: number; loaded: number }>()
+  for (const tool of b.mcpTools) {
+    const s = servers.get(tool.serverName) ?? { name: tool.serverName, tokens: 0, tools: 0, loaded: 0 }
+    s.tools += 1
+    // A tool loaded on demand costs nothing until it is loaded.
+    if (tool.isLoaded) {
+      s.loaded += 1
+      s.tokens += tool.tokens
+    }
+    servers.set(tool.serverName, s)
+  }
+
+  return {
+    total: b.totalTokens,
+    window: b.rawMaxTokens,
+    parts: b.categories
+      .filter(c => c.kind === 'used' && c.tokens > 0)
+      .map(c => ({ id: c.id ?? c.name, name: c.name, tokens: c.tokens }))
+      .sort((x, y) => y.tokens - x.tokens),
+    servers: [...servers.values()].sort((x, y) => y.tokens - x.tokens || y.tools - x.tools).slice(0, 12),
+    memory: b.memoryFiles
+      .map(f => ({ name: f.path.split(/[\\/]/).slice(-2).join('/'), tokens: f.tokens }))
+      .sort((x, y) => y.tokens - x.tokens)
+      .slice(0, 8),
+    ...(b.skills ? { skills: { count: b.skills.totalSkills, tokens: b.skills.tokens } } : {}),
+    ...(b.autoCompactThreshold ? { autoCompactAt: b.autoCompactThreshold } : {}),
+  }
+}
+
+/** What to do about a full context, from what fills it. */
+export function contextAdvice(b: Bloat, live: Live): string[] {
+  const out: string[] = []
+  const big = b.items[0]
+  if (big && big.tokens > 8_000) {
+    out.push(
+      `The biggest item is **${big.label.replace(/\|/g, '/')}** (≈ ${tok(big.tokens)} tokens), re-read by every later request. ` +
+        'Ask for line ranges, a grep, or a summary instead of whole files and logs.',
+    )
+  }
+  const reads = b.kinds.find(k => k.kind === 'Read results')
+  if (reads && b.total > 0 && reads.tokens / b.total > 0.4) {
+    out.push('File reads are most of this chat. Name the exact files and functions in your prompt so Claude reads less.')
+  }
+  const e = b.engine
+  if (e) {
+    const part = (id: string) => e.parts.find(p => p.id === id)?.tokens ?? 0
+    const { rates } = ratesFor(live.model)
+    const per100 = (tokens: number) => usd((tokens * rates.read * 100) / 1e6)
+    const mcp = part('mcp_tools')
+    const top = e.servers.find(s => s.tokens > 0)
+    if (mcp >= 8_000) {
+      out.push(
+        `**MCP tools take ≈ ${tok(mcp)} tokens of every request** (≈ ${per100(mcp)} per 100 requests while cached)` +
+          (top ? `, most of it ${top.name} (≈ ${tok(top.tokens)}, ${top.loaded} tools)` : '') +
+          '. Turn off the servers this chat does not need with /mcp: a tool list that changes mid-chat restarts the cache, so do it at the start.',
+      )
+    }
+    const memory = part('memory_files')
+    if (memory >= 10_000) {
+      out.push(
+        `**Memory files take ≈ ${tok(memory)} tokens of every request**` +
+          (e.memory[0] ? ` (the largest: ${e.memory[0].name}, ≈ ${tok(e.memory[0].tokens)})` : '') +
+          '. Keep CLAUDE.md to what every task needs and move the rest to files Claude reads on demand.',
+      )
+    }
+    if (e.autoCompactAt && e.total > 0) {
+      const left = e.autoCompactAt - e.total
+      if (left > 0 && left < e.autoCompactAt * 0.15) {
+        out.push(
+          `This chat compacts itself in ≈ ${tok(left)} tokens. A compaction re-writes the cache; a /handoff now starts the next chat small instead.`,
+        )
+      }
+    }
+  }
+  if ((live.contextPercent ?? 0) >= 40) {
+    out.push('With this much context, a /handoff to a fresh chat is usually cheaper than carrying on.')
+  }
+
+  return out
 }

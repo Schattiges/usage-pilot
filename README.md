@@ -24,11 +24,12 @@ claude plugin install usage-pilot --marketplace Schattiges/usage-pilot
 
 **Usage bar above the prompt.** One row with context fill, your 5-hour and weekly limits and when they reset, a prompt-cache light: "● hot 47m" (green), "◐ cooling 6m" (amber, the last 10 minutes of a 1h cache or 90 s of a 5m one), "○ cold 47m" (red, with what your next message costs to re-cache), the session's cost, today's cost and, with devices synced, what all of them used today. It has Preflight, Handoff and Stats buttons. In a terminal the same figures show in the status line.
 
-**Cost under every reply.** Next to "Baked for 1m 4s": what that turn cost at API prices, how many requests it took, its cache hit rate, and the effort if this plugin changed it.
+**Cost under every reply.** Next to "Baked for 1m 4s": what that turn cost at API prices, how many requests it took, its cache hit rate, the effort if this plugin changed it, whether it began on a cold cache and what its subagents added.
 
-**Token stats** (`/tokens` or the Stats button):
-- **Now**: each limit with a burn rate, when it hits 100% at that rate and where you end at the window's average pace; a bar for the prompt cache's lifetime, what the cache saved this chat and how many cold starts it paid for; context fill and what each request re-reads; this session's tokens and cost; today against your 7-day average and this week against the last; daily and monthly budgets.
-- **Context**: what fills this chat by kind (file reads, command output, your messages, replies), the largest single items, and what to do about them.
+**Token stats** (`/tokens` or the Stats button; `/tokens <tab>` opens a tab directly):
+- **Now**: each limit with a burn rate, when it hits 100% at that rate and where you end at the window's average pace (a window whose reset time has passed reads "reset", not its old figure); a bar for the prompt cache's lifetime, what the cache saved this chat, how many cold starts it paid for and why the last one happened; context fill and what each request re-reads; this session's tokens and cost; today against your 7-day average and this week against the last; daily and monthly budgets, and where the month ends at its pace so far.
+- **Context**: the whole window as `/context` counts it (system prompt, built-in tools, MCP tools, memory files, skills, messages), the MCP servers and memory files that take the most, what fills the conversation by kind (file reads, command output, your messages, replies), the largest single items, and what to do about them.
+- **Turns**: this chat turn by turn, newest first: how each prompt began, what it cost (its subagents included), its requests, output, cache hit rate, duration and effort, with cold starts marked and a line on where the money went.
 - **Devices**: what each of your devices used today, over 7 and 30 days and in all, when it was last active, a 14-day sparkline, and how the running limit windows split between them. See [Devices](#devices).
 - **Days / Weeks / Months**: requests, new input, output, cache read, cache hit rate and cost per period, plus a 24-hour sparkline and what the cache saved.
 - **Patterns**: the last 30 days by weekday and by hour of the day, and when you are busiest.
@@ -51,9 +52,11 @@ Then **Send improved**, **Send mine**, **Edit improved**, **Edit mine** or **Can
 
 **Keep-warm** (`/keepwarm on`). While you are idle it sends a tiny cache-read ping shortly before the prompt cache expires, so your next message does not re-write the whole context. It stops after a set time idle. The stats pane compares one ping with a cold restart.
 
-**Cache lifetime** is learned from this chat's own requests as soon as one writes the cache; before that from your latest main-chat transcript (subagents, which always write 5-minute caches, are left out). A resumed chat starts the timer at its last reply, so a cache that is still hot shows hot.
+**Cache lifetime and clock** come from Claude Code's own reading of the main chat's cache where it gives one; otherwise the lifetime is learned from this chat's own requests as soon as one writes the cache, and before that from your latest main-chat transcript (subagents, which always write 5-minute caches, are left out). A resumed chat starts the timer at its last reply, so a cache that is still hot shows hot.
 
-**Warnings**: the cache about to cool while you are idle (with what a cold restart would cost), a turn over $1, limits past 75% and 90%, a limit that reset, a cold cache that re-wrote a big context, the daily or monthly budget reached.
+**Cold starts** are counted when a request writes again what the request before it had left in the cache. A step that only adds something big (a whole file, a long log) is not one, and neither is the first request after a compaction. Where Claude Code names the cause (the cache expired, the model or effort was switched, the tool list changed, the conversation was rewritten), the warning and the Now tab say it.
+
+**Warnings**, each given once: the cache about to cool while you are idle (with what a cold restart would cost), a turn over $1 (subagents included), limits past 75% and 90%, **a limit that will run out before it resets at the pace of the last hour**, **a limit that has reset** (also as a desktop notification if it was 80% used or more, so you know you can carry on), a cold cache that re-wrote a big context, and the daily or monthly budget at 80% and when it is reached.
 
 **Export.** `/tokens export` (or **Export CSV** in the stats pane) writes your usage per day, device and model to `~/.claude/usage-pilot/usage-<date>.csv`: date, device, device id, model, requests, the four token counts and the cost.
 
@@ -90,7 +93,8 @@ A device is told apart by what the machine calls itself (its machine id on Linux
 
 | Command | What it does |
 |---|---|
-| `/tokens` | Open the stats pane |
+| `/tokens` | Open the stats pane and answer with the live figures in one line |
+| `/tokens <tab>` | Open it at a tab: `now`, `context`, `turns`, `devices`, `days`, `weeks`, `months`, `patterns`, `models`, `projects`, `sessions`, `tips` |
 | `/tokens export` | Write usage per day, device and model to a CSV file |
 | `/devices [sync \| name <name> \| forget <name>]` | What each device used; sync, rename or remove one |
 | `/preflight [prompt]` | Check a prompt (or the draft in the prompt box) |
@@ -101,13 +105,14 @@ A device is told apart by what the machine calls itself (its machine id on Linux
 
 ## Settings
 
-In `/config` or the plugin's options: cache lifetime (`auto`, `5m`, `1h`), keep-warm and how long it runs, the cooling warning, preflight mode (`prefix`, `always`, `auto`, `off`), the helper model, the expensive-turn warning, a daily and a monthly budget, the handoff threshold, whether the usage bar shows, and device sync (the shared folder or the GitHub token, and this device's name). The Keep-warm and Preflight buttons in the stats pane apply at once.
+In `/config` or the plugin's options: cache lifetime (`auto`, `5m`, `1h`), keep-warm and how long it runs, the cooling warning, preflight mode (`prefix`, `always`, `auto`, `off`), the helper model, the expensive-turn warning, a daily and a monthly budget, the handoff threshold, the notification when a limit resets, whether the usage bar shows, and device sync (the shared folder or the GitHub token, and this device's name). The Keep-warm and Preflight buttons in the stats pane apply at once.
 
 ## Privacy
 
 Usage Pilot runs inside Claude Code on your machine and sends nothing anywhere by itself.
 
 - It reads Claude Code's transcripts for the usage figures the API reported. It keeps sums per hour, model, folder and chat in its own store under your Claude Code configuration folder.
+- The Turns tab shows the first words of each prompt of the chat you are in. They stay in that session and are never stored or synced.
 - Preflight, auto effort, handoff and keep-warm call Claude through your own session, as any prompt does.
 - Device sync is off until you set a folder or a token. It then writes the file described under [Devices](#devices) to that folder, or to a private gist through `api.github.com`, the only host the plugin talks to.
 
@@ -118,7 +123,8 @@ Usage Pilot runs inside Claude Code on your machine and sends nothing anywhere b
 - Estimates are estimates: the helper guesses steps and output, and the cost range is wide on purpose.
 - An effort picked in Preflight or by `auto` applies to one turn. On models without per-message effort a change restarts the cache once; if it does, the cold-start warning says so and what it cost.
 - Keep-warm pings count toward usage like any request, at the cache-read price.
-- Commands answer with one short line, so the plugin adds almost nothing to your context.
+- What the commands answer is shown to you only: it is never sent to the model, so the plugin adds nothing to your context.
+- The burn rate needs about ten minutes of readings; the runway warning comes when the 5-hour limit would run out within the hour (the weekly one within eight hours) and before its reset.
 - Prices are in `hooks/pricing.ts`. A model the table does not know is priced as the current model of its family.
 
 ## Development

@@ -1,4 +1,10 @@
-export type LimitWindow = { kind: string; percentUsed: number; resetsAt?: string }
+export type LimitWindow = {
+  kind: string
+  percentUsed: number
+  resetsAt?: string
+  /** Its reset time has passed and no response has brought a new reading yet. */
+  isReset?: boolean
+}
 
 /** One reading of a rate-limit window, kept to work out the burn rate. */
 export type LimitSample = { t: number; kind: string; pct: number; resetsAt?: string }
@@ -12,7 +18,24 @@ export type TokenCounts = {
 
 export type TurnCost = TokenCounts & { usd: number; steps: number; ms: number }
 
-export type CacheMiss = { at: number; tokens: number; extraUsd: number; idleMs: number }
+export type CacheMiss = {
+  at: number
+  tokens: number
+  extraUsd: number
+  idleMs: number
+  /** Why, as Claude Code names it (`effort_changed`, `ttl_expired_1h`, ...), where it could tell. */
+  causes?: string[]
+}
+
+/** The main chat's prompt cache as Claude Code itself reads it. */
+export type EngineCache = {
+  at: number
+  isWarm: boolean
+  expiresAt?: number
+  ttl: '5m' | '1h'
+  causes?: string[]
+  recacheTokens?: number
+}
 
 export type WarmStats = { pings: number; usd: number; lastAt: number; note?: string }
 
@@ -34,6 +57,10 @@ export type Live = {
   agentSteps: number
   /** When the last main-thread request (or keep-warm ping) started: the cache's clock. */
   lastRefreshAt: number
+  /** The prompt tokens of the main chat's last request: what the next one should find cached. */
+  lastPromptTokens?: number
+  /** Claude Code's own reading of the cache, where this build gives one. */
+  cache?: EngineCache
   ttlMs: number
   ttlLabel: string
   ttlSource: string
@@ -50,6 +77,8 @@ export type Live = {
   pendingText?: string
   /** The effort this mod applies to the running turn's requests. */
   turnEffort?: string
+  /** How often auto effort picked each level in this chat. */
+  autoEffort?: Record<string, number>
 }
 
 export type Bucket = {
@@ -199,9 +228,39 @@ export type Handoff = {
 }
 
 /** One finished turn's cost, matched to its "Baked for …" row by duration. */
-export type TurnTag = { at: number; ms: number; usd: number; steps: number; hit: number; effort?: string }
+export type TurnTag = {
+  at: number
+  ms: number
+  usd: number
+  steps: number
+  hit: number
+  effort?: string
+  /** How the prompt began, for the Turns tab. Kept in this session only. */
+  label?: string
+  output?: number
+  /** New prompt tokens: uncached input and cache writes. */
+  fresh?: number
+  /** Whether the turn began on a cold cache. */
+  isCold?: boolean
+  /** What its subagents cost on top. */
+  agentsUsd?: number
+}
 
 export type BloatItem = { label: string; tokens: number; kind: string }
+
+/** The context window as Claude Code's own /context counts it. */
+export type ContextParts = {
+  total: number
+  window: number
+  /** The rows in use, largest first: system prompt, tools, MCP tools, memory, skills, messages. */
+  parts: { id: string; name: string; tokens: number }[]
+  /** MCP tool schemas by server. */
+  servers: { name: string; tokens: number; tools: number; loaded: number }[]
+  memory: { name: string; tokens: number }[]
+  skills?: { count: number; tokens: number }
+  /** The token count at which the chat compacts itself. */
+  autoCompactAt?: number
+}
 
 /** What fills this chat's context, by kind and by single item. */
 export type Bloat = {
@@ -210,6 +269,7 @@ export type Bloat = {
   messages: number
   kinds: { kind: string; tokens: number; count: number }[]
   items: BloatItem[]
+  engine?: ContextParts
 }
 
 export type Prefs = {

@@ -1,10 +1,25 @@
 import { expect, test } from 'claude-code/testing'
 
-import type { Handoff, Live, Preflight } from '../types'
-import { cacheLine, cacheSavings, cacheState, measureContext, parseAnalysis, projectAtReset } from '../hooks/brain'
+import type { Handoff, Live, Preflight, TurnTag } from '../types'
+import {
+  burnRate,
+  cacheLine,
+  cacheSavings,
+  cacheState,
+  contextAdvice,
+  contextParts,
+  measureContext,
+  missCause,
+  monthForecast,
+  parseAnalysis,
+  projectAtReset,
+  runway,
+  settleLimits,
+  statusText,
+} from '../hooks/brain'
 import { costOf, estimateTurn, ratesFor } from '../hooks/pricing'
 import { latestTtl, parseTranscript, summarize } from '../hooks/scan'
-import { coldDur } from '../hooks/fmt'
+import { clip, coldDur, tok, usd } from '../hooks/fmt'
 import { DEFAULT_PREFS, EMPTY_LIVE } from '../hooks/state'
 
 const NOW = Date.parse('2026-11-18T12:00:00Z')
@@ -331,4 +346,177 @@ test('the stats pane draws the cache lifetime as a bar', async ($, on) => {
   on('state.get', seed({ live: LIVE, prefs: DEFAULT_PREFS, now: NOW, tab: 'now', scanning: '', history: null }))
   const ui = await $.ui.mount({ ...pane('usage-pilot-stats'), surface: 'desktop' })
   expect((await ui.find({ text: /Prompt cache 59m of 1h left/ })) !== undefined).toBe(true)
+})
+
+test('money and token counts change their width where the rounded figure does', async () => {
+  expect(usd(0.004)).toBe('<$0.01')
+  expect(usd(9.994)).toBe('$9.99')
+  expect(usd(9.999)).toBe('$10.0')
+  expect(usd(999.96)).toBe('$1.0k')
+  expect(usd(-0.5)).toBe('-$0.50')
+  expect(tok(999.6)).toBe('1.0k')
+  expect(tok(9_960)).toBe('10k')
+  expect(tok(999_600)).toBe('1.00M')
+  expect(tok(9_996_000)).toBe('10.0M')
+  expect(clip('  fix   the\nlogin bug in auth.ts  ', 14)).toBe('fix the login…')
+})
+
+test('a window past its reset reads as reset until the next reading', async () => {
+  const past = new Date(NOW - 1).toISOString()
+  const ahead = new Date(NOW + HOUR).toISOString()
+  const settled = settleLimits(
+    [
+      { kind: 'five_hour', percentUsed: 85, resetsAt: past },
+      { kind: 'seven_day', percentUsed: 41, resetsAt: ahead },
+    ],
+    NOW,
+  )
+  expect(settled).toEqual([
+    { kind: 'five_hour', percentUsed: 0, isReset: true },
+    { kind: 'seven_day', percentUsed: 41, resetsAt: ahead },
+  ])
+  // Settled again, it stays reset; a new reading replaces it.
+  expect(settleLimits(settled, NOW + HOUR / 2)[0]).toEqual({ kind: 'five_hour', percentUsed: 0, isReset: true })
+  expect(statusText({ ...LIVE, rateLimits: settled }, NOW)).toBe('ctx 8% · 5h reset · 7d 41% · cache hot 59m · $2.40')
+})
+
+test('the burn rate tells when a window runs out before it resets', async () => {
+  const resetsAt = new Date(NOW + 3 * HOUR).toISOString()
+  const samples = [
+    { t: NOW - HOUR / 2, kind: 'five_hour', pct: 40, resetsAt },
+    { t: NOW, kind: 'five_hour', pct: 60, resetsAt },
+  ]
+  expect(burnRate(samples, 'five_hour', NOW)).toBe(40)
+  // 40 points left at 40%/h: one hour, two before the reset.
+  expect(runway(samples, { kind: 'five_hour', percentUsed: 60, resetsAt }, NOW)).toEqual({ etaMs: HOUR, leftMs: 3 * HOUR, rate: 40 })
+  // Idle since the last reading: the pace falls with the time that passed.
+  expect(burnRate(samples, 'five_hour', NOW + HOUR / 2)).toBe(20)
+  expect(runway(samples, { kind: 'five_hour', percentUsed: 60, resetsAt }, NOW + HOUR / 2)).toEqual({
+    etaMs: 2 * HOUR,
+    leftMs: 2.5 * HOUR,
+    rate: 20,
+  })
+  // A window that lasts is no warning, nor one with too few readings.
+  expect(runway(samples, { kind: 'five_hour', percentUsed: 60, resetsAt: new Date(NOW + HOUR / 2).toISOString() }, NOW)).toBe(undefined)
+  expect(burnRate(samples.slice(1), 'five_hour', NOW)).toBe(undefined)
+})
+
+test('names why the cache missed, and forecasts the month', async () => {
+  expect(missCause(['effort_changed', 'ttl_expired_1h'])).toBe('the effort was changed and it expired after an hour idle')
+  expect(missCause(['model_changed', 'model_changed'])).toBe('the model was switched')
+  expect(missCause(['something_new'])).toBe('')
+  expect(missCause(undefined)).toBe('')
+  // Noon on the 18th of a 30-day month: 17.5 days gone.
+  const noon = new Date(2026, 10, 18, 12).getTime()
+  expect(Math.round((monthForecast(35, noon) ?? 0) * 100) / 100).toBe(60)
+  expect(monthForecast(0, noon)).toBe(undefined)
+  expect(monthForecast(5, new Date(2026, 10, 2, 9).getTime())).toBe(undefined)
+})
+
+const BREAKDOWN = {
+  categories: [
+    { id: 'system_prompt', name: 'System prompt', tokens: 4_000, kind: 'used' },
+    { id: 'system_tools', name: 'System tools', tokens: 16_000, kind: 'used' },
+    { id: 'mcp_tools', name: 'MCP tools', tokens: 30_000, kind: 'used' },
+    { id: 'memory_files', name: 'Memory files', tokens: 12_000, kind: 'used' },
+    { id: 'messages', name: 'Messages', tokens: 22_000, kind: 'used' },
+    { id: 'mcp_tools_deferred', name: 'MCP tools (deferred)', tokens: 50_000, kind: 'deferred' },
+    { id: 'free_space', name: 'Free space', tokens: 116_000, kind: 'free' },
+  ],
+  totalTokens: 84_000,
+  rawMaxTokens: 200_000,
+  mcpTools: [
+    { name: 'search', serverName: 'github', tokens: 18_000, isLoaded: true },
+    { name: 'issues', serverName: 'github', tokens: 8_000, isLoaded: true },
+    { name: 'query', serverName: 'postgres', tokens: 4_000, isLoaded: true },
+    { name: 'send', serverName: 'slack', tokens: 9_000, isLoaded: false },
+  ],
+  memoryFiles: [
+    { path: '/work/app/CLAUDE.md', type: 'Project', tokens: 9_000 },
+    { path: '/home/me/.claude/CLAUDE.md', type: 'User', tokens: 3_000 },
+  ],
+  skills: { totalSkills: 12, includedSkills: 12, tokens: 1_500 },
+  autoCompactThreshold: 90_000,
+}
+
+test("the context as Claude Code counts it: its parts, servers and memory files", async () => {
+  const parts = contextParts(BREAKDOWN)
+  expect(parts.parts.map(p => p.id)).toEqual(['mcp_tools', 'messages', 'system_tools', 'memory_files', 'system_prompt'])
+  // A tool not loaded yet costs nothing.
+  expect(parts.servers).toEqual([
+    { name: 'github', tokens: 26_000, tools: 2, loaded: 2 },
+    { name: 'postgres', tokens: 4_000, tools: 1, loaded: 1 },
+    { name: 'slack', tokens: 0, tools: 1, loaded: 0 },
+  ])
+  expect(parts.memory[0]).toEqual({ name: 'app/CLAUDE.md', tokens: 9_000 })
+  expect(parts.skills).toEqual({ count: 12, tokens: 1_500 })
+
+  const bloat = { ...measureContext([], NOW), engine: parts }
+  const advice = contextAdvice(bloat, LIVE).join('\n')
+  // Opus 5.5 reads the cache at $0.20 per MTok: 30k tokens a hundred times is $0.60.
+  expect(advice.includes('**MCP tools take ≈ 30k tokens of every request** (≈ $0.60 per 100 requests while cached)')).toBe(true)
+  expect(advice.includes('most of it github (≈ 26k, 2 tools)')).toBe(true)
+  expect(advice.includes('**Memory files take ≈ 12k tokens of every request** (the largest: app/CLAUDE.md, ≈ 9.0k)')).toBe(true)
+  expect(advice.includes('This chat compacts itself in ≈ 6.0k tokens')).toBe(true)
+})
+
+test('the context tab draws the whole window, its MCP servers and memory files', async ($, on) => {
+  const bloat = { ...measureContext([{ role: 'user', text: 'hello there', toolUses: [] }], NOW), engine: contextParts(BREAKDOWN) }
+  on('state.get', seed({ live: LIVE, prefs: DEFAULT_PREFS, now: NOW, tab: 'context', scanning: '', history: null, bloat }))
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...pane('usage-pilot-stats'), surface })
+    const whole = (await ui.find({ type: 'Markdown', text: /The whole context/ }))?.text ?? ''
+    expect(whole.includes('| MCP tools | 30k | 15.0% |')).toBe(true)
+    expect(whole.includes('| **In use** | **84k** | **42.0%** |')).toBe(true)
+    expect((await ui.find({ type: 'Markdown', text: /MCP server/ }))?.text?.includes('| github | 2 of 2 | 26k |')).toBe(true)
+    expect((await ui.find({ type: 'Markdown', text: /Memory file \|/ }))?.text?.includes('| app/CLAUDE.md | 9.0k |')).toBe(true)
+    expect((await ui.find({ type: 'Text', text: /12 skills listed .* compacts itself at ≈ 90k tokens/ })) !== undefined).toBe(true)
+    expect((await ui.find({ type: 'Markdown', text: /Turn off the servers this chat does not need/ })) !== undefined).toBe(true)
+    await ui.unmount()
+  }
+})
+
+test('the turns tab lists the chat turn by turn and says where the money went', async ($, on) => {
+  const turns: TurnTag[] = [
+    { at: NOW - 5 * 60_000, ms: 20_000, usd: 0.1, steps: 2, hit: 0.9, label: 'what does auth.ts do', output: 800 },
+    { at: NOW - 4 * 60_000, ms: 300_000, usd: 4.2, steps: 30, hit: 0.95, label: 'refactor the | whole module', output: 40_000, agentsUsd: 1.8, effort: 'high' },
+    { at: NOW - 3 * 60_000, ms: 9_000, usd: 0.05, steps: 1, hit: 0.97, label: 'thanks', output: 100 },
+    { at: NOW - 60_000, ms: 30_000, usd: 0.65, steps: 3, hit: 0.1, label: 'and the tests', output: 2_000, isCold: true },
+  ]
+  on('state.get', seed({ live: LIVE, prefs: DEFAULT_PREFS, now: NOW, tab: 'turns', scanning: '', history: null, turnCosts: turns }))
+
+  const ui = await $.ui.mount({ ...pane('usage-pilot-stats'), surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^4 turns/ }))?.text).toBe(
+    '4 turns in this chat · $6.80 at API prices · average $1.70 · 36 requests',
+  )
+  const rows = ((await ui.find({ type: 'Markdown', text: /Prompt/ }))?.text ?? '').split('\n').slice(2)
+  // Newest first; a turn's subagents are in its cost; a | in a prompt does not break the table.
+  expect(rows[0]?.includes('and the tests ○ | $0.65 | 3 | 2.0k | 10% | 30s')).toBe(true)
+  expect(rows[2]?.includes('refactor the / whole module +sub | $6.00 | 30 | 40k | 95% | 5m 00s | high |')).toBe(true)
+  const notes = (await ui.find({ type: 'Markdown', text: /most expensive/ }))?.text ?? ''
+  expect(notes.includes('The 3 most expensive turns are 99% of this chat\'s cost; the top one began "refactor the | whole module" ($6.00).')).toBe(true)
+  expect(notes.includes('+sub: subagents added $1.80 (26% of the chat).')).toBe(true)
+  await ui.unmount()
+
+  // A narrow pane keeps the columns that answer "which prompt, how much".
+  const narrow = await $.ui.mount({ ...pane('usage-pilot-stats'), surface: 'terminal', props: { ...pane('usage-pilot-stats').props, bodyColumns: 60 } })
+  expect(((await narrow.find({ type: 'Markdown', text: /Prompt/ }))?.text ?? '').startsWith('| Time | Prompt | Cost | Cache hit |')).toBe(true)
+  await narrow.unmount()
+})
+
+test('the month is forecast against its budget', async ($, on) => {
+  const bucket = (usd: number) => ({ req: 10, input: 0, output: 1_000, cacheRead: 0, write5m: 0, write1h: 0, usd, saved: 0 })
+  const history = {
+    scannedAt: NOW, files: 3, readFiles: 3,
+    days: [], weeks: [], months: [], models: [], projects: [], sessions: [], hours: [], weekdays: [], dayHours: [],
+    today: bucket(2), week: bucket(9), lastWeek: bucket(8), month: bucket(35), total: bucket(120),
+    windows: {}, ttl1hShare: 1,
+  }
+  const noon = new Date(2026, 10, 18, 12).getTime()
+  on('state.get', seed({ live: LIVE, prefs: DEFAULT_PREFS, now: noon, tab: 'now', scanning: '', history }))
+
+  const ui = await $.ui.mount({ ...pane('usage-pilot-stats'), surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^At this month's pace/ }))?.text).toBe("At this month's pace it ends at ≈ $60.0 at API prices.")
+  await ui.unmount()
 })

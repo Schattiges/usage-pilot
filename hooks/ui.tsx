@@ -1,8 +1,20 @@
 import type { ElementTable } from 'claude-code'
 
-import type { Bloat, Devices, Handoff, History, HistoryRow, Live, Preflight, Prefs } from '../types'
-import { burnRate, cacheSavings, cacheState, hitRate, projectAtReset, tips, trendLine, ttlOf } from './brain'
-import { ago, clock, coldDur, dur, pct, shortDur, tok, usd, weekdayName, windowName, windowShort, windowMs } from './fmt'
+import type { Bloat, Devices, Handoff, History, HistoryRow, Live, Preflight, Prefs, TurnTag } from '../types'
+import {
+  burnRate,
+  cacheSavings,
+  cacheState,
+  contextAdvice,
+  hitRate,
+  missCause,
+  monthForecast,
+  projectAtReset,
+  tips,
+  trendLine,
+  ttlOf,
+} from './brain'
+import { ago, clip, clock, coldDur, dur, pct, shortDur, tok, usd, weekdayName, windowName, windowShort, windowMs } from './fmt'
 import { contextCost, EFFORTS, estimateTurn, modelLabel } from './pricing'
 
 type UI = ElementTable
@@ -43,8 +55,8 @@ export function bandView(
         return (
           <Box key={`w-${w.kind}`} flexDirection="row" columnGap={1}>
             <Text dimColor>· {windowShort(w.kind)}</Text>
-            <Text color={levelColor(w.percentUsed)}>{pct(w.percentUsed)}</Text>
-            {!isNarrow && Number.isFinite(resets) && <Text dimColor>↻{shortDur(resets - now)}</Text>}
+            <Text color={levelColor(w.percentUsed)}>{w.isReset ? 'reset' : pct(w.percentUsed)}</Text>
+            {!isNarrow && Number.isFinite(resets) && resets > now && <Text dimColor>↻{shortDur(resets - now)}</Text>}
           </Box>
         )
       })}
@@ -105,11 +117,14 @@ export type StatsData = {
   monthlyBudget: number
   keepWarmMinutes: number
   bloat: Bloat | null
+  /** This chat's finished turns, oldest first. */
+  turns: readonly TurnTag[]
 }
 
 const TABS: readonly (readonly [string, string])[] = [
   ['now', 'Now'],
   ['context', 'Context'],
+  ['turns', 'Turns'],
   ['devices', 'Devices'],
   ['days', 'Days'],
   ['weeks', 'Weeks'],
@@ -120,6 +135,9 @@ const TABS: readonly (readonly [string, string])[] = [
   ['sessions', 'Sessions'],
   ['tips', 'Tips'],
 ]
+
+/** Every tab's key, in the order drawn: what /tokens takes as its argument. */
+export const TAB_KEYS: readonly string[] = TABS.map(([key]) => key)
 
 /** The tabs that can show every device together. */
 const SCOPED = new Set(['days', 'weeks', 'months', 'patterns', 'models'])
@@ -258,6 +276,7 @@ export function statsView(ui: UI, d: StatsData, act: StatsActions) {
         </Box>
       )}
       {d.tab === 'context' && contextView(ui, d, act)}
+      {d.tab === 'turns' && turnsView(ui, d)}
       {d.tab === 'tips' && <Markdown text={tips(d.live, d.hist, d.now, d.devices).map(t => `- ${t}`).join('\n')} />}
       {FROM_HISTORY.has(d.tab) && !hist && <Text dimColor>Reading your transcripts…</Text>}
       <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
@@ -408,6 +427,10 @@ function nowView(ui: UI, d: StatsData, act: StatsActions) {
   const everywhere = isShared(d.devices) ? d.allHist : null
   const spentToday = (everywhere ?? hist)?.today.usd ?? 0
   const spentMonth = (everywhere ?? hist)?.month.usd ?? 0
+  const forecast = monthForecast(spentMonth, now)
+  const picks = Object.entries(live.autoEffort ?? {}).sort((a, b) => b[1] - a[1])
+  const autoLine =
+    picks.length > 0 ? `Auto effort picked ${picks.map(([level, n]) => `${level} ${n}x`).join(' · ')} in this chat.` : ''
 
   return (
     <Box flexDirection="column" rowGap={1}>
@@ -430,6 +453,15 @@ function nowView(ui: UI, d: StatsData, act: StatsActions) {
                 (eta !== undefined && left !== undefined && eta < left
                   ? `reaches 100% at ${clock(now + eta)}, ${dur(left - eta)} before the reset.`
                   : 'stays under the limit until it resets.')
+
+        if (w.isReset) {
+          return (
+            <Box key={`lim-${w.kind}`} flexDirection="column">
+              <Progress label={windowName(w.kind)} value={0} valueText="reset · a fresh window is open" color="success" />
+              <Text dimColor>Its new reading arrives with the next reply.</Text>
+            </Box>
+          )
+        }
 
         return (
           <Box key={`lim-${w.kind}`} flexDirection="column">
@@ -520,9 +552,11 @@ function nowView(ui: UI, d: StatsData, act: StatsActions) {
       {live.lastMiss && (
         <Text color="warning">
           {`Last cold start ${clock(live.lastMiss.at)}: re-wrote ${tok(live.lastMiss.tokens)} tokens ` +
-            (live.lastMiss.idleMs > live.ttlMs
-              ? `after ${dur(live.lastMiss.idleMs)} idle`
-              : 'mid-chat (a model or effort switch, a compaction or a changed system prompt)') +
+            (missCause(live.lastMiss.causes)
+              ? `because ${missCause(live.lastMiss.causes)}`
+              : live.lastMiss.idleMs > live.ttlMs
+                ? `after ${dur(live.lastMiss.idleMs)} idle`
+                : 'mid-chat (a model or effort switch, a compaction or a changed system prompt)') +
             ` (≈ ${usd(live.lastMiss.extraUsd)} extra).`}
         </Text>
       )}
@@ -530,6 +564,7 @@ function nowView(ui: UI, d: StatsData, act: StatsActions) {
         {`Model ${live.model ? modelLabel(live.model) : 'not known yet'} · effort ${live.effort ?? 'default'}` +
           (live.pendingEffort ? ` · next turn at ${live.pendingEffort}` : '')}
       </Text>
+      {autoLine && <Text dimColor>{autoLine}</Text>}
 
       <Text bold>Totals</Text>
       {hist ? (
@@ -560,6 +595,20 @@ function nowView(ui: UI, d: StatsData, act: StatsActions) {
           valueText={`${usd(spentMonth)} of ${usd(d.monthlyBudget)}`}
           color={levelColor((spentMonth / d.monthlyBudget) * 100)}
         />
+      )}
+      {hist && forecast !== undefined && (
+        <Text
+          color={d.monthlyBudget > 0 && forecast > d.monthlyBudget ? 'warning' : undefined}
+          dimColor={!(d.monthlyBudget > 0 && forecast > d.monthlyBudget)}
+        >
+          {`At this month's pace it ends at ≈ ${usd(forecast)}` +
+            (isShared(d.devices) ? ' across your devices' : '') +
+            (d.monthlyBudget > 0
+              ? forecast > d.monthlyBudget
+                ? `, ${usd(forecast - d.monthlyBudget)} over the ${usd(d.monthlyBudget)} budget.`
+                : `, inside the ${usd(d.monthlyBudget)} budget.`
+              : ' at API prices.')}
+        </Text>
       )}
       {hist && (
         <Text dimColor>
@@ -750,36 +799,108 @@ function contextView(ui: UI, d: StatsData, act: StatsActions) {
   }
   const max = Math.max(0, ...b.kinds.map(k => k.tokens))
   const fixed = Math.max(0, ctx - b.total)
+  const e = b.engine
   const kinds =
-    '| What | Items | ≈ Tokens | |\n|---|--:|--:|---|\n' +
+    '| In the conversation | Items | ≈ Tokens | |\n|---|--:|--:|---|\n' +
     b.kinds.map(k => `| ${k.kind} | ${k.count} | ${tok(k.tokens)} | ${bar(k.tokens, max)} |`).join('\n') +
-    (ctx > 0 ? `\n| System prompt, tools, memory | | ≈ ${tok(fixed)} | |` : '')
+    (ctx > 0 && !e ? `\n| System prompt, tools, memory | | ≈ ${tok(fixed)} | |` : '')
   const items =
     '| Largest single items | ≈ Tokens |\n|---|--:|\n' +
-    b.items.map(i => `| ${i.label.replace(/\|/g, '/')} | ${tok(i.tokens)} |`).join('\n')
-  const big = b.items[0]
-  const advice: string[] = []
-  if (big && big.tokens > 8_000) {
-    advice.push(
-      `The biggest item is **${big.label}** (≈ ${tok(big.tokens)} tokens), re-read by every later request. ` +
-        'Ask for line ranges, a grep, or a summary instead of whole files and logs.',
-    )
-  }
-  const reads = b.kinds.find(k => k.kind === 'Read results')
-  if (reads && b.total > 0 && reads.tokens / b.total > 0.4) {
-    advice.push('File reads are most of this chat. Name the exact files and functions in your prompt so Claude reads less.')
-  }
-  if ((d.live.contextPercent ?? 0) >= 40) {
-    advice.push('With this much context, a /handoff to a fresh chat is usually cheaper than carrying on.')
-  }
+    b.items.map(i => `| ${cellText(i.label)} | ${tok(i.tokens)} |`).join('\n')
+  // The whole window as /context counts it: what a request carries before the conversation even starts.
+  const partMax = Math.max(0, ...(e?.parts.map(p => p.tokens) ?? []))
+  const whole = e
+    ? '| The whole context | Tokens | Of the window | |\n|---|--:|--:|---|\n' +
+      e.parts
+        .map(
+          p =>
+            `| ${cellText(p.name)} | ${tok(p.tokens)} | ${e.window > 0 ? `${((p.tokens / e.window) * 100).toFixed(1)}%` : '–'} | ${bar(p.tokens, partMax)} |`,
+        )
+        .join('\n') +
+      `\n| **In use** | **${tok(e.total)}** | **${e.window > 0 ? `${((e.total / e.window) * 100).toFixed(1)}%` : '–'}** | |`
+    : ''
+  const servers = e?.servers.filter(x => x.tools > 0) ?? []
+  const serverTable =
+    servers.length > 0
+      ? '| MCP server | Tools loaded | Tokens |\n|---|--:|--:|\n' +
+        servers.map(x => `| ${cellText(x.name)} | ${x.loaded} of ${x.tools} | ${x.tokens ? tok(x.tokens) : '·'} |`).join('\n')
+      : ''
+  const memoryTable =
+    e && e.memory.length > 0
+      ? '| Memory file | Tokens |\n|---|--:|\n' + e.memory.map(x => `| ${cellText(x.name)} | ${tok(x.tokens)} |`).join('\n')
+      : ''
+  const advice = contextAdvice(b, d.live)
 
   return (
     <Box flexDirection="column" rowGap={1}>
-      <Text dimColor>{`Estimated from ${b.messages} messages (about 3.6 characters per token), measured ${clock(b.at)}.`}</Text>
+      {whole && <Markdown text={whole} />}
+      {e && (
+        <Text dimColor>
+          {'As /context counts it' +
+            (e.skills ? ` · ${e.skills.count} skills listed (≈ ${tok(e.skills.tokens)} tokens)` : '') +
+            (e.autoCompactAt ? ` · the chat compacts itself at ≈ ${tok(e.autoCompactAt)} tokens` : '') +
+            '.'}
+        </Text>
+      )}
+      {serverTable && <Markdown text={serverTable} />}
+      {memoryTable && <Markdown text={memoryTable} />}
       <Markdown text={kinds} />
+      <Text dimColor>{`Estimated from ${b.messages} messages (about 3.6 characters per token), measured ${clock(b.at)}.`}</Text>
       {b.items.length > 0 && <Markdown text={items} />}
       {advice.length > 0 && <Markdown text={advice.map(a => `- ${a}`).join('\n')} />}
       <Button key="ctx-measure" label="Measure again" onPress={() => act.measure()} />
+    </Box>
+  )
+}
+
+// ---------------------------------------------------------------- turns tab
+
+/** This chat, turn by turn: what each prompt cost and why. */
+function turnsView(ui: UI, d: StatsData) {
+  const { Box, Text, Markdown } = ui
+  const turns = d.turns
+  if (turns.length === 0) {
+    return <Text dimColor>No finished turn in this chat yet. Each prompt you send is listed here with what it cost.</Text>
+  }
+  const whole = (t: TurnTag) => t.usd + (t.agentsUsd ?? 0)
+  const isNarrow = d.columns < 100
+  const shown = turns.slice(-30).reverse()
+  const max = Math.max(0, ...shown.map(whole))
+  const mark = (t: TurnTag) => (t.isCold ? ' ○' : '') + (t.agentsUsd ? ' +sub' : '')
+  const name = (t: TurnTag) => cellText(clip(t.label ?? '', isNarrow ? 28 : 48)) || '–'
+  const head = isNarrow
+    ? '| Time | Prompt | Cost | Cache hit |\n|---|---|--:|--:|'
+    : '| Time | Prompt | Cost | Requests | Output | Cache hit | Took | Effort | |\n|---|---|--:|--:|--:|--:|--:|---|---|'
+  const lines = shown.map(t =>
+    isNarrow
+      ? `| ${clock(t.at)} | ${name(t)}${mark(t)} | ${usd(whole(t))} | ${Math.round(t.hit * 100)}% |`
+      : `| ${clock(t.at)} | ${name(t)}${mark(t)} | ${usd(whole(t))} | ${t.steps} | ${t.output === undefined ? '–' : tok(t.output)} | ${Math.round(t.hit * 100)}% | ${dur(t.ms)} | ${t.effort ?? '·'} | ${bar(whole(t), max, 8)} |`,
+  )
+  const total = turns.reduce((s, t) => s + whole(t), 0)
+  const sorted = [...turns].sort((a, b) => whole(b) - whole(a))
+  const top = sorted.slice(0, Math.min(3, sorted.length))
+  const topShare = total > 0 ? top.reduce((s, t) => s + whole(t), 0) / total : 0
+  const cold = turns.filter(t => t.isCold).length
+  const agents = turns.reduce((s, t) => s + (t.agentsUsd ?? 0), 0)
+  const first = sorted[0]
+  const notes = [
+    turns.length > 3 && first && topShare >= 0.5
+      ? `The ${top.length} most expensive turns are ${Math.round(topShare * 100)}% of this chat's cost` +
+        (first.label ? `; the top one began "${clip(first.label, 40)}" (${usd(whole(first))}).` : '.')
+      : '',
+    cold > 0 ? `○ ${cold} turn${cold === 1 ? '' : 's'} began on a cold cache and re-wrote the context.` : '',
+    agents >= 0.01 ? `+sub: subagents added ${usd(agents)} (${Math.round((agents / Math.max(total, 1e-9)) * 100)}% of the chat).` : '',
+  ].filter(Boolean)
+
+  return (
+    <Box flexDirection="column" rowGap={1}>
+      <Text>
+        {`${turns.length} turn${turns.length === 1 ? '' : 's'} in this chat · ${usd(total)} at API prices · ` +
+          `average ${usd(total / turns.length)} · ${turns.reduce((s, t) => s + t.steps, 0)} requests`}
+      </Text>
+      <Markdown text={[head, ...lines].join('\n')} />
+      {turns.length > shown.length && <Text dimColor>{`The latest ${shown.length} of ${turns.length} turns, newest first.`}</Text>}
+      {notes.length > 0 && <Markdown text={notes.map(n => `- ${n}`).join('\n')} />}
     </Box>
   )
 }

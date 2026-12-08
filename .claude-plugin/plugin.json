@@ -1,7 +1,7 @@
 {
   "name": "usage-pilot",
-  "version": "1.0.0",
-  "description": "Use Claude more efficiently: live limits and cache timer, cost per reply, what each of your devices used, in-depth token and cost stats, keep-warm, preflight and auto effort, context breakdown and handoff to a fresh chat.",
+  "version": "1.1.0",
+  "description": "Use Claude more efficiently: live limits with a warning before they run out and a word when they reset, a cache timer that names why a cold start happened, cost per reply and per turn, what each of your devices used, in-depth token and cost stats, keep-warm, preflight and auto effort, the full context breakdown and handoff to a fresh chat.",
   "author": {
     "name": "Schattiges"
   },
@@ -14,6 +14,8 @@
     "limits",
     "cost",
     "prompt cache",
+    "context",
+    "budget",
     "devices",
     "sync",
     "effort",
@@ -29,7 +31,7 @@
     "cacheTtl": {
       "type": "string",
       "title": "Prompt cache lifetime",
-      "description": "auto learns it from this chat's own requests (1h on most subscriptions, 5m on the API), then from your latest main-chat transcripts.",
+      "description": "auto takes it from Claude Code's own reading of the cache, else from this chat's own requests (1h on most subscriptions, 5m on the API), then from your latest main-chat transcripts.",
       "default": "auto",
       "options": [
         "auto",
@@ -82,13 +84,13 @@
     "dailyBudgetUsd": {
       "type": "number",
       "title": "Daily budget (USD, API prices)",
-      "description": "A bar in the stats pane and a warning when reached. With devices synced it counts all of them. 0 means no budget.",
+      "description": "A bar in the stats pane, a warning at 80% and another when it is reached. With devices synced it counts all of them. 0 means no budget.",
       "default": 0
     },
     "monthlyBudgetUsd": {
       "type": "number",
       "title": "Monthly budget (USD, API prices)",
-      "description": "A bar in the stats pane and a warning when reached. With devices synced it counts all of them. 0 means no budget.",
+      "description": "A bar in the stats pane with a forecast of where the month ends, a warning at 80% and another when it is reached. With devices synced it counts all of them. 0 means no budget.",
       "default": 0
     },
     "handoffAtPercent": {
@@ -96,6 +98,12 @@
       "title": "Suggest a handoff when the context is this full (%)",
       "description": "0 turns the suggestion off.",
       "default": 60
+    },
+    "notifyReset": {
+      "type": "boolean",
+      "title": "Notify when a limit resets",
+      "description": "A desktop notification when a limit window that was at least 80% used has reset, so you know you can carry on. A toast says it either way.",
+      "default": true
     },
     "showBand": {
       "type": "boolean",

@@ -8,7 +8,7 @@
     {
       "name": "usage-pilot",
       "source": "./",
-      "description": "Live limits and cache timer, cost per reply, usage per device, token and cost stats, keep-warm, preflight and auto effort, context breakdown, handoff."
+      "description": "Live limits with runway and reset warnings, a cache timer that names its cold starts, cost per reply and per turn, usage per device, token and cost stats, keep-warm, preflight and auto effort, the full context breakdown, handoff."
     }
   ]
 }

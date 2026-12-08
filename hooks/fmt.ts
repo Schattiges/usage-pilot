@@ -2,20 +2,22 @@ const p2 = (n: number) => String(n).padStart(2, '0')
 
 export function usd(n: number | undefined): string {
   if (n === undefined || !Number.isFinite(n)) return '–'
+  if (n < 0) return '-' + usd(-n)
   if (n === 0) return '$0'
   if (n < 0.01) return '<$0.01'
-  if (n < 10) return '$' + n.toFixed(2)
-  if (n < 1000) return '$' + n.toFixed(1)
+  // The steps sit where the rounded figure changes its width, so $9.999 reads $10.0, not $10.00.
+  if (n < 9.995) return '$' + n.toFixed(2)
+  if (n < 999.95) return '$' + n.toFixed(1)
 
   return '$' + (n / 1000).toFixed(1) + 'k'
 }
 
 export function tok(n: number | undefined): string {
   if (n === undefined || !Number.isFinite(n)) return '–'
-  if (n < 1000) return String(Math.round(n))
-  if (n < 1e6) return (n / 1e3).toFixed(n < 1e4 ? 1 : 0) + 'k'
+  if (n < 999.5) return String(Math.max(0, Math.round(n)))
+  if (n < 999_500) return (n / 1e3).toFixed(n < 9_950 ? 1 : 0) + 'k'
 
-  return (n / 1e6).toFixed(n < 1e7 ? 2 : 1) + 'M'
+  return (n / 1e6).toFixed(n < 9_995_000 ? 2 : 1) + 'M'
 }
 
 export function dur(ms: number): string {
@@ -138,6 +140,22 @@ export function ago(ms: number): string {
   if (h < 48) return `${h}h ago`
 
   return `${Math.floor(h / 24)}d ago`
+}
+
+/** How many days the month `t` falls in has, and which of them `t` is (1 on the first), with the part of today gone. */
+export function monthProgress(t: number): { days: number; elapsed: number } {
+  const d = new Date(t)
+  const days = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()
+  const start = new Date(d.getFullYear(), d.getMonth(), 1).getTime()
+
+  return { days, elapsed: Math.min(days, Math.max(0, (t - start) / 86_400_000)) }
+}
+
+/** A text cut to `max` characters on one line, an ellipsis where it was cut. */
+export function clip(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+
+  return flat.length > max ? flat.slice(0, Math.max(0, max - 1)).trimEnd() + '…' : flat
 }
 
 /** A short stable id for a text (two FNV-1a passes): names files and devices, guards nothing. */

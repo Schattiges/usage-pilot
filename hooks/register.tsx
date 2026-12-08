@@ -1,5 +1,11 @@
 import { atom, read, update } from 'claude-code'
-import type { PromptSubmitAttachment, Register, RenderSurface, SessionMessage } from 'claude-code'
+import type {
+  PromptSubmitAttachment,
+  Register,
+  RenderSurface,
+  SessionMessage,
+  SessionPromptCache,
+} from 'claude-code'
 
 import type {
   Bloat,
@@ -16,19 +22,25 @@ import type {
   TurnTag,
 } from '../types'
 import {
+  ANALYSIS_SCHEMA,
   AUTO_LEVELS,
   cacheLine,
   cacheState,
+  contextParts,
   effortQuestion,
   measureContext,
   HANDOFF_PROMPT,
   KEEPALIVE_PROMPT,
+  missCause,
   parseAnalysis,
   PREFLIGHT_SYSTEM,
   preflightPrompt,
+  runway,
+  settleLimits,
+  statusText,
   ttlOf,
 } from './brain'
-import { basename, cleanPath, coldDur, dayKey, dur, monthKey, pct, shortDur, tok, usd, windowName, windowShort } from './fmt'
+import { basename, cleanPath, clip, dayKey, dur, monthKey, shortDur, tok, usd, windowName } from './fmt'
 import { costOf, EFFORTS, ratesFor, withWrites } from './pricing'
 import {
   asCache,
@@ -59,7 +71,7 @@ import {
   tombstone,
 } from './sync'
 import type { GistState, Target } from './sync'
-import { bandView, handoffView, preflightView, statsView } from './ui'
+import { bandView, handoffView, preflightView, statsView, TAB_KEYS } from './ui'
 
 // Change a shape tag when that value's fields change: a value stored under an
 // older tag then reads as the initial instead of meeting new code.
@@ -100,43 +112,18 @@ const HOUR = 3_600_000
 const MINUTE = 60_000
 const LEDGER_KEY = 'ledger-v1'
 /** The version a device file names where the manifest cannot be read. */
-const VERSION = '1.0.0'
+const VERSION = '1.1.0'
 /** How much of a resumed chat's transcript is read for its last reply: the end of it. */
 const TAIL = 256 * 1024
 const CONTINUE = 'Continue this work from the handoff a previous chat wrote:\n\n'
 
-const COMMANDS = [
-  {
-    name: 'tokens',
-    description: 'Usage Pilot: limits, cache timer, usage and cost stats, tips (export writes a CSV)',
-    argumentHint: '[export]',
-    immediate: true,
-  },
-  {
-    name: 'devices',
-    description: 'Usage Pilot: what each of your devices used, and syncing them',
-    argumentHint: '[sync | name <name> | forget <name>]',
-    immediate: true,
-  },
-  {
-    name: 'preflight',
-    description: 'Check a prompt before sending it: effort, plan, cost and an improved version',
-    argumentHint: '[prompt]',
-  },
-  {
-    name: 'handoff',
-    description: 'Write a handoff and continue in a fresh chat to save tokens',
-    argumentHint: '[what to focus on]',
-  },
-  { name: 'handoff-load', description: "Put this project's latest handoff into the prompt" },
-  { name: 'cache', description: 'Usage Pilot: is the prompt cache hot, and what a cold start would cost', immediate: true },
-  {
-    name: 'keepwarm',
-    description: 'Keep the prompt cache warm while idle (on/off)',
-    argumentHint: '[on|off]',
-    immediate: true,
-  },
-] as const
+const STARTING = 'Usage Pilot is still starting.'
+/** A limit that resets from at least this full is worth a word; from `NOTIFY_FROM`, a notification too. */
+const TELL_RESET_FROM = 50
+const NOTIFY_FROM = 80
+
+/** A command's answer the person reads and the model never does: it adds nothing to the context. */
+const say = (text: string) => ({ text, isTextDisplayOnly: true as const })
 
 type UsageRow = {
   model: string
@@ -165,6 +152,10 @@ type Actions = {
   sendPreflight(which: 'mine' | 'improved'): Promise<void>
   editPreflight(which: 'mine' | 'improved'): Promise<void>
   cancelPreflight(): Promise<void>
+  /** The live figures in one line, with today's spend once the history is read. */
+  summary(): Promise<string>
+  /** Says, once each, which of these windows have passed their reset time. */
+  tellResets(limits: readonly LimitWindow[], t: number): Promise<void>
   startHandoff(focus?: string): Promise<void>
   continueFresh(surface: RenderSurface): Promise<void>
   copyHandoff(surface: RenderSurface): Promise<void>
@@ -191,6 +182,7 @@ export const register: Register = (on, options) => {
     monthlyBudgetUsd: Number(options.monthlyBudgetUsd ?? 0),
     showBand: options.showBand !== false,
     coolingAlert: options.coolingAlert !== false,
+    notifyReset: options.notifyReset !== false,
     syncFolder: String(options.syncFolder ?? '').trim(),
     syncToken: String(options.syncToken ?? '').trim(),
     deviceName: String(options.deviceName ?? '').trim(),
@@ -200,16 +192,42 @@ export const register: Register = (on, options) => {
 
   let act: Actions | undefined
   let lastTtlMs = 5 * 60_000
+  /** The lifetime Claude Code itself reports for the main chat's cache; beats what this mod works out. */
+  let engineTtl: '1h' | '5m' | undefined
   /** The lifetime this session's own requests wrote with; beats any history. */
   let seenTtl: '1h' | '5m' | undefined
   /** The cache clock already alerted about, so each idle stretch alerts once. */
   let coolingAlertedFor = 0
   let forks = 0
   let isTurnActive = false
+  /** The effort applied to the running turn's requests: one picked in preflight or by auto effort. */
+  let turnEffort: string | undefined
   let bypassOnce = false
   let hasSuggestedHandoff = false
-  let turn = { usd: 0, steps: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, startedAt: 0 }
+  const newTurn = (startedAt = 0, label = '') => ({
+    usd: 0,
+    steps: 0,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    startedAt,
+    label,
+    isCold: false,
+    agentsUsd: 0,
+  })
+  let turn = newTurn()
+  /** The warnings already given, so each window is told once on this device, whichever session sees it. */
   const alerted = new Set<string>()
+  /** Keeps `alerted` across sessions; set once the session's store is at hand. */
+  let keepAlerted: (() => void) | undefined
+  const alertOnce = (key: string): boolean => {
+    if (alerted.has(key)) return false
+    alerted.add(key)
+    keepAlerted?.()
+
+    return true
+  }
 
   function withUsage(
     l: Live,
@@ -217,14 +235,21 @@ export const register: Register = (on, options) => {
     limits: readonly LimitWindow[],
     sessionUsd: number | undefined,
     t: number,
+    cache?: SessionPromptCache,
   ): Live {
-    const rateLimits = limits.map(w => ({ kind: w.kind, percentUsed: w.percentUsed, resetsAt: w.resetsAt }))
-    const samples = [
-      ...l.samples,
-      ...rateLimits.map(w => ({ t, kind: w.kind, pct: w.percentUsed, resetsAt: w.resetsAt })),
-    ]
-      .filter(s => s.t > t - 3 * HOUR)
-      .slice(-150)
+    const rateLimits = settleLimits(limits, t)
+    // A busy turn measures after every request: a reading that says nothing new is kept
+    // once in two minutes, so the samples still span the time a burn rate needs.
+    const samples = [...l.samples]
+    for (const w of rateLimits) {
+      const last = samples.findLast(s => s.kind === w.kind)
+      if (last && last.pct === w.percentUsed && last.resetsAt === w.resetsAt && t - last.t < 2 * MINUTE) continue
+      samples.push({ t, kind: w.kind, pct: w.percentUsed, ...(w.resetsAt ? { resetsAt: w.resetsAt } : {}) })
+    }
+    if (cache && opt.cacheTtl === 'auto') engineTtl = cache.ttl
+    // Claude Code's own cache clock: it knows a resumed chat's last request and every request since.
+    const lifetime = cache?.ttl === '1h' ? HOUR : 5 * MINUTE
+    const refreshed = cache?.expiresAt === undefined ? 0 : Math.min(t, cache.expiresAt - lifetime)
 
     return {
       ...l,
@@ -232,8 +257,22 @@ export const register: Register = (on, options) => {
       contextWindow: context.window || l.contextWindow,
       contextPercent: context.percent ?? l.contextPercent,
       rateLimits,
-      samples,
+      samples: samples.filter(s => s.t > t - 3 * HOUR).slice(-400),
       sessionUsd: sessionUsd ?? l.sessionUsd,
+      lastRefreshAt: Math.max(l.lastRefreshAt, refreshed),
+      ...(cache
+        ? {
+            cache: {
+              at: t,
+              isWarm: cache.isWarm,
+              ttl: cache.ttl,
+              ...(cache.expiresAt === undefined ? {} : { expiresAt: cache.expiresAt }),
+              ...(cache.lastMissCauses ? { causes: [...cache.lastMissCauses] } : {}),
+              ...(cache.recacheTokens === undefined ? {} : { recacheTokens: cache.recacheTokens }),
+            },
+          }
+        : {}),
+      ...(cache && opt.cacheTtl === 'auto' ? ttlFrom(undefined) : {}),
     }
   }
 
@@ -244,6 +283,9 @@ export const register: Register = (on, options) => {
   ): Pick<Live, 'ttlMs' | 'ttlLabel' | 'ttlSource'> {
     if (opt.cacheTtl === '5m' || opt.cacheTtl === '1h') {
       return { ttlMs: opt.cacheTtl === '1h' ? HOUR : 5 * 60_000, ttlLabel: opt.cacheTtl, ttlSource: 'from settings' }
+    }
+    if (engineTtl) {
+      return { ttlMs: engineTtl === '1h' ? HOUR : 5 * 60_000, ttlLabel: engineTtl, ttlSource: 'as Claude Code reports it' }
     }
     if (seenTtl) {
       return { ttlMs: seenTtl === '1h' ? HOUR : 5 * 60_000, ttlLabel: seenTtl, ttlSource: 'seen in this chat' }
@@ -263,7 +305,45 @@ export const register: Register = (on, options) => {
   // ============================================================ session
 
   on('session.start', async ($, e, next) => {
-    for (const command of COMMANDS) await $.command.register(command)
+    await $.command.register({
+      name: 'tokens',
+      description: 'Usage Pilot: limits, cache timer, usage and cost stats, tips (a tab opens it there; export writes a CSV)',
+      argumentHint: '[now | context | turns | devices | days | weeks | months | patterns | models | projects | sessions | tips | export]',
+      immediate: true,
+    })
+    await $.command.register({
+      name: 'devices',
+      description: 'Usage Pilot: what each of your devices used, and syncing them',
+      argumentHint: '[sync | name <name> | forget <name>]',
+      immediate: true,
+    })
+    await $.command.register({
+      name: 'preflight',
+      description: 'Check a prompt before sending it: effort, plan, cost and an improved version',
+      argumentHint: '[prompt]',
+    })
+    await $.command.register({
+      name: 'handoff',
+      description: 'Write a handoff and continue in a fresh chat to save tokens',
+      argumentHint: '[what to focus on]',
+    })
+    await $.command.register({ name: 'handoff-load', description: "Put this project's latest handoff into the prompt" })
+    await $.command.register({
+      name: 'cache',
+      description: 'Usage Pilot: is the prompt cache hot, and what a cold start would cost',
+      immediate: true,
+    })
+    await $.command.register({
+      name: 'keepwarm',
+      description: 'Keep the prompt cache warm while idle (on/off)',
+      argumentHint: '[on|off]',
+      immediate: true,
+    })
+    const told = (await $.store.get('alerted').catch(() => undefined)) as unknown
+    if (Array.isArray(told)) for (const key of told) if (typeof key === 'string') alerted.add(key)
+    keepAlerted = () => {
+      $.store.set('alerted', [...alerted].slice(-80)).catch(() => undefined)
+    }
 
     let isPinging = false
     let isScanning = false
@@ -272,8 +352,8 @@ export const register: Register = (on, options) => {
     let lastScanAt = 0
     let preflightSeq = 0
     let isLedgerDirty = false
-    let budgetToastDay = ''
-    let budgetToastMonth = ''
+    /** Per day and per month: whether its budget was said to be near, or reached. */
+    const budgetTold = new Map<string, 'near' | 'reached'>()
     let isSyncing = false
     /** Set once a scan has finished: before that there is nothing true to publish. */
     let hasScanned = false
@@ -356,16 +436,22 @@ export const register: Register = (on, options) => {
 
     const checkBudgets = (today: number, month: number, t: number, isEverywhere: boolean) => {
       const across = isEverywhere ? ' across your devices' : ''
-      const day = dayKey(t)
-      if (opt.dailyBudgetUsd > 0 && today >= opt.dailyBudgetUsd && budgetToastDay !== day) {
-        budgetToastDay = day
-        $.ui.toast(`Daily budget reached: ${usd(today)} of ${usd(opt.dailyBudgetUsd)} today${across} (API prices).`)
+      // One word at four fifths, one when it is reached: never the first after the second.
+      const tell = (name: string, spent: number, budget: number, period: string, key: string) => {
+        if (!(budget > 0)) return
+        const level = spent >= budget ? 'reached' : spent >= budget * 0.8 ? 'near' : undefined
+        const was = budgetTold.get(key)
+        if (!level || was === 'reached' || was === level) return
+        budgetTold.set(key, level)
+        const figures = `${usd(spent)} of ${usd(budget)} ${period}${across} (API prices).`
+        $.ui.toast(
+          level === 'reached'
+            ? `${name} budget reached: ${figures}`
+            : `${name} budget ${Math.round((spent / budget) * 100)}% used: ${figures}`,
+        )
       }
-      const thisMonth = monthKey(t)
-      if (opt.monthlyBudgetUsd > 0 && month >= opt.monthlyBudgetUsd && budgetToastMonth !== thisMonth) {
-        budgetToastMonth = thisMonth
-        $.ui.toast(`Monthly budget reached: ${usd(month)} of ${usd(opt.monthlyBudgetUsd)} this month${across} (API prices).`)
-      }
+      tell('Daily', today, opt.dailyBudgetUsd, 'today', `day:${dayKey(t)}`)
+      tell('Monthly', month, opt.monthlyBudgetUsd, 'this month', `month:${monthKey(t)}`)
     }
 
     /** Draws the devices from what is known now: this one's fresh rows and the others' last files. */
@@ -420,6 +506,8 @@ export const register: Register = (on, options) => {
         return `This device is now "${me.name}".`
       }
       if (verb === 'forget') {
+        if (target.kind === 'off') return 'Device sync is off, so there is no other device to forget.'
+        if (!name) return 'Name the device to forget: /devices forget <name>.'
         const wanted = name.toLowerCase()
         const doc = docs.find(d => d.id !== me.id && !d.gone && (d.name.toLowerCase() === wanted || d.id === wanted))
         if (!doc) {
@@ -625,26 +713,37 @@ export const register: Register = (on, options) => {
       await $.store.set(LEDGER_KEY, ledger)
     }
 
+    // A window's reading stays as the last response left it: once its reset time
+    // passes while the chat is idle, say so instead of showing the old figure.
+    const tellResets = async (limits: readonly LimitWindow[], t: number): Promise<void> => {
+      for (const w of limits) {
+        if (w.resetsAt === undefined || !(Date.parse(w.resetsAt) <= t)) continue
+        if (w.percentUsed < TELL_RESET_FROM || !alertOnce(`${w.kind}:${w.resetsAt}:reset`)) continue
+        const text = `${windowName(w.kind)} has reset (it was at ${w.percentUsed}%): a fresh window is open.`
+        $.ui.toast(text)
+        // Worth a notification where the person was likely waiting for it.
+        if (opt.notifyReset && w.percentUsed >= NOTIFY_FROM) {
+          await $.ui.notify(text, { title: 'Usage Pilot' }).catch(() => undefined)
+        }
+      }
+    }
+
+    const resetCheck = async (t: number): Promise<void> => {
+      const l = await read($, liveAtom)
+      if (!l.rateLimits.some(w => w.resetsAt !== undefined && Date.parse(w.resetsAt) <= t)) return
+      await update($, liveAtom, x => ({ ...x, rateLimits: settleLimits(x.rateLimits, t) }))
+      await tellResets(l.rateLimits, t)
+    }
+
     const tick = async (): Promise<void> => {
       const t = await $.clock.now()
       await update($, nowAtom, () => t)
       await keepWarm(t)
       await coolingCheck(t)
+      await resetCheck(t)
       if (t - lastScanAt > 10 * 60_000) later(runScan)
       await saveLedger()
-      if (surface === 'terminal') {
-        const l = await read($, liveAtom)
-        const cache = cacheState(l, t)
-        const limits = l.rateLimits.map(w => `${windowShort(w.kind)} ${pct(w.percentUsed)}`).join(' · ')
-        const warm = l.isTurnRunning
-          ? 'hot'
-          : cache.isWarm
-            ? `${cache.isCooling ? 'cooling' : 'hot'} ${shortDur(cache.leftMs)}`
-            : cache.hasCache
-              ? `cold ${coldDur(-cache.leftMs)}`
-              : '–'
-        $.ui.status(`ctx ${pct(l.contextPercent)}${limits ? ' · ' + limits : ''} · cache ${warm} · ${usd(l.sessionUsd ?? l.ownUsd)}`)
-      }
+      if (surface === 'terminal') $.ui.status(statusText(await read($, liveAtom), t))
     }
 
     // After a turn: once things are quiet for a moment, pick up its usage.
@@ -668,15 +767,22 @@ export const register: Register = (on, options) => {
       } catch {
         // a fresh chat
       }
-      const r = await $.model.complete({
+      const request = {
         model: opt.helperModel,
         system: PREFLIGHT_SYSTEM,
         prompt: preflightPrompt(text, recent, l, cache.hasCache && !cache.isWarm),
-        maxTokens: 2_000,
-        effort: 'low',
+        // Room for a long prompt's improved version beside the plan.
+        maxTokens: 4_000,
+        effort: 'low' as const,
         timeoutMs: 60_000,
-      })
-      const helperUsd = costOf(r.usage, helperModelId)
+      }
+      // The reply is held to the form where the provider takes a schema; where it refuses this one, ask plainly.
+      let r = await $.model.complete({ ...request, schema: ANALYSIS_SCHEMA })
+      let helperUsd = costOf(r.usage, r.model ?? helperModelId)
+      if (!r.isAnswered && r.reason === 'api-error' && r.status === 400) {
+        r = await $.model.complete(request)
+        helperUsd += costOf(r.usage, r.model ?? helperModelId)
+      }
       await update($, liveAtom, x => ({ ...x, ownUsd: x.ownUsd + helperUsd }))
       const a = r.isAnswered ? parseAnalysis(r.text) : undefined
       if (!a) {
@@ -785,7 +891,7 @@ export const register: Register = (on, options) => {
           maxTokens: 3_000,
           timeoutMs: 120_000,
         })
-        cost += costOf(c.usage, helperModelId)
+        cost += costOf(c.usage, c.model ?? helperModelId)
         text = c.isAnswered ? c.text.trim() : ''
         if (!text) {
           await update($, handoffAtom, () => ({ status: 'error' as const, error: c.isAnswered ? 'empty answer' : c.reason, at: t }))
@@ -842,11 +948,30 @@ export const register: Register = (on, options) => {
       },
       saveLedger,
       measureContext: async () => {
-        const rows = await $.session.messages()
+        const rows = await $.session.messages().catch(() => [] as SessionMessage[])
         const bloat = measureContext(rows, await $.clock.now())
-        await update($, bloatAtom, () => bloat)
+        // What the conversation's rows cannot show: the system prompt, tools, MCP servers, memory and skills,
+        // as /context counts them. The summary is estimated locally and sends no request.
+        const breakdown = await $.session
+          .usage({ breakdown: 'summary' })
+          .then(u => u.context.breakdown)
+          .catch(() => undefined)
+        await update($, bloatAtom, () => (breakdown ? { ...bloat, engine: contextParts(breakdown) } : bloat))
+      },
+      summary: async () => {
+        const t = await $.clock.now()
+        const hist = await read($, historyAtom)
+        const everywhere = await read($, allHistoryAtom)
+        const today = everywhere
+          ? ` · today ${usd(hist?.today.usd ?? 0)} here, ${usd(everywhere.today.usd)} on all devices`
+          : hist
+            ? ` · today ${usd(hist.today.usd)}`
+            : ''
+
+        return `${statusText(await read($, liveAtom), t)}${today}.`
       },
       tick,
+      tellResets,
       startPreflight,
       retryPreflight: async () => {
         const p = await read($, preflightAtom)
@@ -953,7 +1078,14 @@ export const register: Register = (on, options) => {
     const model = await $.session.model()
     const u = await $.session.usage()
     const t = await $.clock.now()
-    await update($, liveAtom, l => ({ ...withUsage(l, u.context, u.rateLimits, u.cost?.usd, t), ...ttlFrom(share, recent), model: l.model || model }))
+    await update($, liveAtom, l => ({
+      // Claude Code's own cache reading, where this build gives one, names the lifetime itself.
+      ...withUsage(l, u.context, u.rateLimits, u.cost?.usd, t, u.promptCache),
+      ...ttlFrom(share, recent),
+      model: l.model || model,
+      // A resumed chat: what its last request sent is what the next one should find cached.
+      lastPromptTokens: l.lastPromptTokens ?? u.context.tokens,
+    }))
     await update($, nowAtom, () => t)
 
     // A resumed chat: start the cache clock at its last reply, so a hot cache shows hot.
@@ -987,8 +1119,12 @@ export const register: Register = (on, options) => {
 
   on('session.end', async ($, e, next) => {
     await act?.finish().catch(() => undefined)
-    if (e.reason === 'clear') {
+    // A /clear, or another chat resumed in this one's place: the figures of the chat that ends go with it.
+    if (e.reason === 'clear' || e.reason === 'resume') {
       hasSuggestedHandoff = false
+      isTurnActive = false
+      turnEffort = undefined
+      turn = newTurn()
       await update($, liveAtom, l => ({
         ...EMPTY_LIVE,
         model: l.model,
@@ -999,6 +1135,8 @@ export const register: Register = (on, options) => {
         rateLimits: l.rateLimits,
         samples: l.samples,
       }))
+      await update($, turnCostsAtom, () => [])
+      await update($, bloatAtom, () => null)
     }
 
     return next(e)
@@ -1013,20 +1151,35 @@ export const register: Register = (on, options) => {
         $.ui.toast(`${windowName(w.kind)} has reset: ${w.percentUsed}% used now.`)
       }
     }
-    await update($, liveAtom, l => withUsage(l, e.context, e.rateLimits, e.cost?.usd, t))
+    await update($, liveAtom, l => withUsage(l, e.context, e.rateLimits, e.cost?.usd, t, e.promptCache))
+    const after = await read($, liveAtom)
+    // A reading the last response left behind may be of a window that has ended since.
+    await act?.tellResets(e.rateLimits, t)
 
-    for (const w of e.rateLimits) {
+    for (const w of after.rateLimits) {
+      // The highest level passed is the one to tell; the lower ones are told with it.
+      let told: number | undefined
       for (const level of [75, 90]) {
-        const key = `${w.kind}:${w.resetsAt ?? ''}:${level}`
-        if (w.percentUsed < level || alerted.has(key)) continue
-        alerted.add(key)
+        if (w.percentUsed >= level && alertOnce(`${w.kind}:${w.resetsAt ?? ''}:${level}`)) told = level
+      }
+      if (told !== undefined) {
         const resets = w.resetsAt ? Date.parse(w.resetsAt) : NaN
         $.ui.toast(
           `${windowName(w.kind)} at ${w.percentUsed}%` +
             (Number.isFinite(resets) ? `, resets in ${dur(resets - t)}.` : '.') +
-            (level >= 90 ? ' Lower the effort or save big tasks for later.' : ''),
+            (told >= 90 ? ' Lower the effort or save big tasks for later.' : ''),
         )
+        continue
       }
+      // Not yet near the limit, but on the way to it before the window resets.
+      const short = runway(after.samples, w, t)
+      const horizon = w.kind === 'five_hour' ? HOUR : 8 * HOUR
+      if (!short || short.etaMs > horizon || w.percentUsed < 40 || w.percentUsed >= 90) continue
+      if (!alertOnce(`${w.kind}:${w.resetsAt ?? ''}:runway`)) continue
+      $.ui.toast(
+        `${windowName(w.kind)} at ${w.percentUsed}%: at this pace (≈ ${short.rate.toFixed(0)}%/h) it is used up in ${dur(short.etaMs)}, ` +
+          `${dur(short.leftMs - short.etaMs)} before it resets. Lower the effort or pause the big tasks.`,
+      )
     }
     const percent = e.context.percent ?? 0
     if (!hasSuggestedHandoff && opt.handoffAtPercent > 0 && percent >= opt.handoffAtPercent) {
@@ -1046,7 +1199,7 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) {
       isTurnActive = true
       const t = await $.clock.now()
-      turn = { usd: 0, steps: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, startedAt: t }
+      turn = newTurn(t, clip(e.text, 60))
       await update($, liveAtom, l => {
         const isPicked =
           l.pendingEffort !== undefined &&
@@ -1062,6 +1215,7 @@ export const register: Register = (on, options) => {
           pendingText: isPicked ? undefined : l.pendingText,
         }
       })
+      turnEffort = (await read($, liveAtom)).turnEffort
     }
 
     return next(e)
@@ -1072,14 +1226,12 @@ export const register: Register = (on, options) => {
     // A keep-warm ping or a handoff is counted where it is made.
     if (isMain && !isTurnActive && forks > 0) return yield* next(e)
     const started = await $.clock.now()
-    const l = await read($, liveAtom)
-    const level = EFFORTS.find(x => x === l.turnEffort)
+    const level = EFFORTS.find(x => x === turnEffort)
     const input =
       isMain && level && typeof e.effort === 'string' && e.effort !== level ? { ...e, effort: level as Level } : e
     const result = yield* next(input)
     if (!result.usage) return result
     const usage = withWrites(result.usage)
-    act?.ledgerAdd(usage, started)
     if (isMain && opt.cacheTtl === 'auto') {
       const w1 = usage.ephemeral_1h_input_tokens ?? 0
       const w5 = usage.ephemeral_5m_input_tokens ?? 0
@@ -1090,12 +1242,17 @@ export const register: Register = (on, options) => {
         await update($, liveAtom, x => ({ ...x, ...ttlFrom(undefined) }))
       }
     }
-    lastTtlMs = (await read($, liveAtom)).ttlMs
+    // Read after the lifetime is settled, so this request is priced and judged by it.
+    const l = await read($, liveAtom)
+    lastTtlMs = l.ttlMs
+    act?.ledgerAdd(usage, started)
+    const cost = costOf(usage, usage.model, ttlOf(l))
+    const prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens
 
     let miss: CacheMiss | undefined
     await update($, liveAtom, x => {
+      miss = undefined
       const ttl = ttlOf(x)
-      const cost = costOf(usage, usage.model, ttl)
       const counted: Live = {
         ...x,
         ownUsd: x.ownUsd + cost,
@@ -1108,14 +1265,18 @@ export const register: Register = (on, options) => {
         },
       }
       if (!isMain) return { ...counted, agentsUsd: x.agentsUsd + cost, agentSteps: x.agentSteps + 1 }
-      const written = usage.cache_creation_input_tokens
-      if (x.lastRefreshAt > 0 && written > 20_000 && usage.cache_read_input_tokens < written) {
+      // A cold start writes again what the last request left in the cache: the part of that
+      // prompt this one did not read back. What a step adds (a big file read) is new, not a miss,
+      // and a prompt that shrank was compacted or cleared, which no keep-warm would have saved.
+      const expected = x.lastPromptTokens ?? 0
+      const lost = Math.min(usage.cache_creation_input_tokens, expected - usage.cache_read_input_tokens)
+      if (x.lastRefreshAt > 0 && lost > 20_000 && prompt >= expected * 0.8) {
         const { rates } = ratesFor(usage.model)
         const write = ttl === '1h' ? rates.write1h : rates.write5m
         miss = {
           at: started,
-          tokens: written,
-          extraUsd: (written * (write - rates.read)) / 1e6,
+          tokens: lost,
+          extraUsd: (lost * (write - rates.read)) / 1e6,
           idleMs: started - x.lastRefreshAt,
         }
       }
@@ -1125,6 +1286,7 @@ export const register: Register = (on, options) => {
         model: usage.model || x.model,
         effort: typeof e.effort === 'string' ? e.effort : x.effort,
         lastRefreshAt: started,
+        lastPromptTokens: prompt,
         lastMiss: miss ?? x.lastMiss,
         misses: miss
           ? { count: (x.misses?.count ?? 0) + 1, usd: (x.misses?.usd ?? 0) + miss.extraUsd }
@@ -1132,19 +1294,35 @@ export const register: Register = (on, options) => {
       }
     })
     if (isMain) {
-      turn.usd += costOf(usage, usage.model, ttlOf(l))
+      turn.usd += cost
       turn.steps += 1
       turn.input += usage.input_tokens
       turn.output += usage.output_tokens
       turn.cacheRead += usage.cache_read_input_tokens
       turn.cacheWrite += usage.cache_creation_input_tokens
+    } else if (isTurnActive) {
+      turn.agentsUsd += cost
     }
     const m = miss as CacheMiss | undefined
-    if (m && m.extraUsd >= 0.05) {
-      $.ui.toast(
-        `Cache was cold${m.idleMs > l.ttlMs ? ` after ${dur(m.idleMs)} idle` : ''}: ` +
-          `re-wrote ${tok(m.tokens)} tokens (≈ ${usd(m.extraUsd)} extra).`,
-      )
+    if (m) {
+      turn.isCold = true
+      // Claude Code names why, where it could tell: a switch of model or effort, an expiry, a rewrite.
+      const causes = await $.session
+        .usage()
+        .then(u => u.promptCache?.lastMissCauses)
+        .catch(() => undefined)
+      const why = missCause(causes)
+      if (causes?.length) {
+        await update($, liveAtom, x =>
+          x.lastMiss?.at === m.at ? { ...x, lastMiss: { ...x.lastMiss, causes: [...causes] } } : x,
+        )
+      }
+      if (m.extraUsd >= 0.05) {
+        $.ui.toast(
+          `Cache was cold${why ? `: ${why}` : m.idleMs > l.ttlMs ? ` after ${dur(m.idleMs)} idle` : ''}. ` +
+            `It re-wrote ${tok(m.tokens)} tokens (≈ ${usd(m.extraUsd)} extra).`,
+        )
+      }
     }
 
     return result
@@ -1155,12 +1333,34 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return result
     isTurnActive = false
     const t = await $.clock.now()
-    const done = { ...turn, ms: e.durationMs || t - turn.startedAt }
-    const applied = (await read($, liveAtom)).turnEffort
+    const ran = turn
+    const done = {
+      usd: ran.usd,
+      steps: ran.steps,
+      input: ran.input,
+      output: ran.output,
+      cacheRead: ran.cacheRead,
+      cacheWrite: ran.cacheWrite,
+      ms: e.durationMs || t - ran.startedAt,
+    }
+    const applied = turnEffort
+    turnEffort = undefined
     if (done.steps > 0) {
       const prompt = done.cacheRead + done.input + done.cacheWrite
       const hit = prompt > 0 ? done.cacheRead / prompt : 0
-      const tag: TurnTag = { at: t, ms: done.ms, usd: done.usd, steps: done.steps, hit, effort: applied }
+      const tag: TurnTag = {
+        at: t,
+        ms: done.ms,
+        usd: done.usd,
+        steps: done.steps,
+        hit,
+        output: done.output,
+        fresh: done.input + done.cacheWrite,
+        ...(applied ? { effort: applied } : {}),
+        ...(ran.label ? { label: ran.label } : {}),
+        ...(ran.isCold ? { isCold: true } : {}),
+        ...(ran.agentsUsd > 0 ? { agentsUsd: ran.agentsUsd } : {}),
+      }
       await update($, turnCostsAtom, list => [...list, tag].slice(-300))
     }
     await update($, liveAtom, l => ({
@@ -1171,8 +1371,13 @@ export const register: Register = (on, options) => {
       warm: { ...l.warm, note: undefined },
       lastTurn: done.steps > 0 ? done : l.lastTurn,
     }))
-    if (opt.expensiveTurnUsd > 0 && done.usd >= opt.expensiveTurnUsd) {
-      $.ui.toast(`That turn cost ≈ ${usd(done.usd)} at API prices (${done.steps} requests, ${dur(done.ms)}).`)
+    const whole = done.usd + ran.agentsUsd
+    if (opt.expensiveTurnUsd > 0 && whole >= opt.expensiveTurnUsd) {
+      $.ui.toast(
+        `That turn cost ≈ ${usd(whole)} at API prices (${done.steps} requests, ${dur(done.ms)}` +
+          (ran.agentsUsd > 0 ? `, ${usd(ran.agentsUsd)} of it subagents` : '') +
+          ').',
+      )
     }
     act?.scheduleScan()
     // A short session may end before the next tick: keep what this turn used now.
@@ -1210,10 +1415,16 @@ export const register: Register = (on, options) => {
         level = undefined
       }
       const current = (await read($, liveAtom)).effort
-      if (level && level !== current) {
-        await update($, liveAtom, l => ({ ...l, pendingEffort: level, pendingText: e.text }))
-        $.ui.toast(`Auto effort: ${level} for this prompt (session: ${current ?? 'default'}).`)
-      }
+      const picked = level
+      const isChange = picked !== undefined && picked !== current
+      await update($, liveAtom, l => ({
+        ...l,
+        // An effort left over from a prompt that was never sent does not carry to this one.
+        pendingEffort: isChange ? picked : undefined,
+        pendingText: isChange ? e.text : undefined,
+        autoEffort: picked ? { ...l.autoEffort, [picked]: (l.autoEffort?.[picked] ?? 0) + 1 } : l.autoEffort,
+      }))
+      if (isChange) $.ui.toast(`Auto effort: ${picked} for this prompt (session: ${current ?? 'default'}).`)
       return next(e)
     }
     if (!isWanted || !prompt || !act) return next(e)
@@ -1225,45 +1436,63 @@ export const register: Register = (on, options) => {
 
   // ============================================================ commands
 
+  // What these commands answer is for the person: none of it is sent to the model or kept in the context.
+
   on('command.run', { command: 'tokens' }, async ($, e) => {
-    if (e.args.trim().toLowerCase() === 'export') {
-      return { text: act ? await act.exportCsv() : 'Usage Pilot is still starting.' }
+    if (!act) return say(STARTING)
+    const arg = e.args.trim().toLowerCase()
+    if (arg === 'export') return say(await act.exportCsv())
+    if (arg && !TAB_KEYS.includes(arg)) {
+      return say(`"${arg}" is no tab of Token stats. Try /tokens with one of: ${TAB_KEYS.join(', ')}, export.`)
     }
-    act?.later(() => act?.openStats() ?? Promise.resolve())
-    return { text: 'Opened Token stats.' }
+    const tab = arg || undefined
+    act.later(() => act?.openStats(tab) ?? Promise.resolve())
+    if (tab === 'context') act.later(() => act?.measureContext() ?? Promise.resolve())
+
+    return say(`${await act.summary()}\nOpened Token stats${tab ? ` at ${tab}` : ''}.`)
   })
 
   on('command.run', { command: 'devices' }, async ($, e) => {
-    return { text: act ? await act.devices(e.args) : 'Usage Pilot is still starting.' }
+    return say(act ? await act.devices(e.args) : STARTING)
   })
 
   on('command.run', { command: 'preflight' }, async ($, e) => {
+    if (!act) return say(STARTING)
     const text = e.args.trim()
-    act?.later(() => (text ? act?.startPreflight(text) : act?.preflightFromComposer()) ?? Promise.resolve())
-    return { text: 'Preflight opened.' }
+    act.later(() => (text ? act?.startPreflight(text) : act?.preflightFromComposer()) ?? Promise.resolve())
+    return say('Preflight opened.')
   })
 
   on('command.run', { command: 'handoff' }, async ($, e) => {
+    if (!act) return say(STARTING)
     const focus = e.args.trim()
-    act?.later(() => act?.startHandoff(focus) ?? Promise.resolve())
-    return { text: 'Writing a handoff in the Handoff pane.' }
+    act.later(() => act?.startHandoff(focus) ?? Promise.resolve())
+    return say('Writing a handoff in the Handoff pane.')
   })
 
   on('command.run', { command: 'handoff-load' }, async () => {
-    return { text: act ? await act.loadHandoff() : 'Usage Pilot is still starting.' }
+    return say(act ? await act.loadHandoff() : STARTING)
   })
 
   on('command.run', { command: 'cache' }, async $ => {
-    return { text: cacheLine(await read($, liveAtom), await $.clock.now()) }
+    return say(cacheLine(await read($, liveAtom), await $.clock.now()))
   })
 
   on('command.run', { command: 'keepwarm' }, async ($, e) => {
+    if (!act) return say(STARTING)
     const arg = e.args.trim().toLowerCase()
-    const prefs = await act?.setPrefs(p => ({
+    if (arg && arg !== 'on' && arg !== 'off') return say('Use /keepwarm on, /keepwarm off, or /keepwarm alone to switch it.')
+    const prefs = await act.setPrefs(p => ({
       ...p,
       keepWarm: arg === 'on' ? true : arg === 'off' ? false : !p.keepWarm,
     }))
-    return { text: `Keep-warm ${prefs?.keepWarm ? 'on' : 'off'}.` }
+    const l = await read($, liveAtom)
+    return say(
+      prefs.keepWarm
+        ? `Keep-warm on: while you are idle, a small ping renews the cache before its ${l.ttlLabel} lifetime ends` +
+            (opt.keepWarmMinutes > 0 ? `, for up to ${shortDur(opt.keepWarmMinutes * MINUTE)} after your last turn.` : '.')
+        : 'Keep-warm off.',
+    )
   })
 
   // ============================================================ drawing
@@ -1294,7 +1523,12 @@ export const register: Register = (on, options) => {
       read($, prefsAtom),
       read($, scanningAtom),
     ])
-    const [bloat, allHist, devices] = await Promise.all([read($, bloatAtom), read($, allHistoryAtom), read($, devicesAtom)])
+    const [bloat, allHist, devices, turns] = await Promise.all([
+      read($, bloatAtom),
+      read($, allHistoryAtom),
+      read($, devicesAtom),
+      read($, turnCostsAtom),
+    ])
 
     return statsView(
       $.ui.resolve(e),
@@ -1312,6 +1546,7 @@ export const register: Register = (on, options) => {
         monthlyBudget: opt.monthlyBudgetUsd,
         keepWarmMinutes: opt.keepWarmMinutes,
         bloat,
+        turns,
       },
       {
         setTab: key => {
@@ -1373,10 +1608,11 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'TurnDuration' }, async ($, e, next) => {
     if (e.props.waitingFor) return next(e)
     const tags = await read($, turnCostsAtom)
+    // Two turns of the same length: the later one, which is the row most likely being drawn.
     let best: TurnTag | undefined
     for (const tag of tags) {
       const gap = Math.abs(tag.ms - e.props.durationMs)
-      if (gap <= 1_500 && (!best || gap < Math.abs(best.ms - e.props.durationMs))) best = tag
+      if (gap <= 1_500 && (!best || gap <= Math.abs(best.ms - e.props.durationMs))) best = tag
     }
     if (!best) return next(e)
     const { Box, Text } = $.ui.resolve(e)
@@ -1387,7 +1623,9 @@ export const register: Register = (on, options) => {
         {row}
         <Text dimColor>
           {`· ≈ ${usd(best.usd)} · ${best.steps} req · cache ${Math.round(best.hit * 100)}%` +
-            (best.effort ? ` · ${best.effort}` : '')}
+            (best.effort ? ` · ${best.effort}` : '') +
+            (best.isCold ? ' · cold start' : '') +
+            (best.agentsUsd ? ` · + ${usd(best.agentsUsd)} subagents` : '')}
         </Text>
       </Box>
     )
