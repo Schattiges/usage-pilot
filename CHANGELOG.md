@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.0
+
+### Added
+- **Project memory.** `/map` writes a short map of the project into `CLAUDE.md` (stack, commands, layout, key files, the files worked on most) and a `memory/` folder beside it: `index.md` (every folder, and each source file with what it defines), `tools.md` (where the tools are installed on each machine, with versions), `notes.md` (decisions and gotchas) and the latest handoff. Claude starts every chat with the map and reads the rest only when it needs it, instead of searching the project. Written from the project's own files with no model call; your own CLAUDE.md content is never touched, and `/map remove` takes the block out again.
+- The map **learns from your chats**: the files read and edited most and the build and test commands that worked are counted on your machine and put into the map on the next `/map`.
+- A **Memory tab** in the stats pane: the map, what it costs per request, how many searches and file reads this chat needed to find things, and buttons to write, refresh or remove the map and to have Claude write the project notes.
+- Settings **Project memory** (`suggest`, `auto`, `off`) and **Project memory: folder name**. On `auto` the map is written when a project has none and refreshed once it is a week old.
+- **Handoffs in the project**: where a project has a map, the latest handoff is also kept as `memory/handoff.md` and named by the map, and `/handoff-load` takes the newer of the two.
+- **Recent turns** on the Now tab: the chat's last turns with cost, requests and cache hit rate.
+- `/tokens` now answers with one line of where things stand (today, this chat, limits, context, cache).
+- A budget **warning at 80%**, before it is reached.
+
+### Fixed
+- After **Send** in the Preflight pane, the next prompt you typed skipped its own check (in `always` mode and with `??`).
+- A prompt checked with the Preflight button stayed in the prompt box after it was sent from the pane, ready to be sent twice.
+- The budget warning was repeated by every chat opened that day; it is now said once per day (or month) across all chats.
+- The burn rate of a limit went blank in long, busy sessions, because the readings it is worked out from were cut off too early.
+- The handoff suggestion came only once per chat, even after the context was compacted and filled up again.
+- An effort picked for one turn could be applied to a much later turn when the prompt it was picked for never ran; it is now dropped after 10 minutes.
+- `/clear` left the context breakdown and the turn list of the old chat in the pane.
+- Token counts and costs could round into "1000k" or "$1000.0" instead of the next unit.
+- A failing preflight check can no longer hold a prompt back: it goes on as typed.
+
 ## 1.0.0
 
 ### Added

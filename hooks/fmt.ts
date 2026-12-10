@@ -4,18 +4,19 @@ export function usd(n: number | undefined): string {
   if (n === undefined || !Number.isFinite(n)) return '–'
   if (n === 0) return '$0'
   if (n < 0.01) return '<$0.01'
-  if (n < 10) return '$' + n.toFixed(2)
-  if (n < 1000) return '$' + n.toFixed(1)
+  if (n < 9.995) return '$' + n.toFixed(2)
+  if (n < 999.95) return '$' + n.toFixed(1)
 
   return '$' + (n / 1000).toFixed(1) + 'k'
 }
 
 export function tok(n: number | undefined): string {
   if (n === undefined || !Number.isFinite(n)) return '–'
-  if (n < 1000) return String(Math.round(n))
-  if (n < 1e6) return (n / 1e3).toFixed(n < 1e4 ? 1 : 0) + 'k'
+  // Each step ends where rounding would spill into the next: 999.6 reads "1.0k", never "1000".
+  if (n < 999.5) return String(Math.round(n))
+  if (n < 999_500) return (n / 1e3).toFixed(n < 9_950 ? 1 : 0) + 'k'
 
-  return (n / 1e6).toFixed(n < 1e7 ? 2 : 1) + 'M'
+  return (n / 1e6).toFixed(n < 9_995_000 ? 2 : 1) + 'M'
 }
 
 export function dur(ms: number): string {

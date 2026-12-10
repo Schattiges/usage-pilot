@@ -48,6 +48,8 @@ export type Live = {
   /** An effort picked in preflight, waiting for the turn of `pendingText`. */
   pendingEffort?: string
   pendingText?: string
+  /** When that effort was picked: one whose prompt never ran is let go. */
+  pendingAt?: number
   /** The effort this mod applies to the running turn's requests. */
   turnEffort?: string
 }
@@ -212,6 +214,33 @@ export type Bloat = {
   items: BloatItem[]
 }
 
+/** The project's memory: its map in CLAUDE.md and the memory folder beside it. */
+export type MemoryInfo = {
+  /** The project's root folder, and its name. */
+  root: string
+  name: string
+  /** `none`: no map written yet. `unfit`: no project here to map (a home folder). */
+  status: 'none' | 'ready' | 'writing' | 'error' | 'unfit'
+  error?: string
+  /** The memory folder and the CLAUDE.md that holds the map, both relative to the root. */
+  folder: string
+  file: string
+  /** When the map was written. */
+  at?: number
+  /** The map as it stands in CLAUDE.md, and about how many tokens every request re-reads for it. */
+  block?: string
+  tokens: number
+  /** What the last write counted: the project's files, and those its index describes. */
+  files?: number
+  indexed?: number
+  /** What chats here came back to: files, and commands that worked. */
+  topFiles: string[]
+  topCommands: string[]
+  /** This chat's tool calls spent looking for things, and the files it read. */
+  searches: number
+  reads: number
+}
+
 export type Prefs = {
   keepWarm: boolean
   preflight: string
@@ -232,6 +261,7 @@ declare module 'claude-code' {
       prefs: Shaped<Prefs>
       turnCosts: Shaped<TurnTag[]>
       bloat: Shaped<Bloat | null>
+      memory: Shaped<MemoryInfo | null>
       tab: string
       now: number
       scanning: string

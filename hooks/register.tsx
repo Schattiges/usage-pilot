@@ -11,6 +11,7 @@ import type {
   History,
   LimitWindow,
   Live,
+  MemoryInfo,
   Preflight,
   Prefs,
   TurnTag,
@@ -29,7 +30,11 @@ import {
   ttlOf,
 } from './brain'
 import { basename, cleanPath, coldDur, dayKey, dur, monthKey, pct, shortDur, tok, usd, windowName, windowShort } from './fmt'
+import { notesPrompt } from './memory'
+import type { Call } from './memory'
 import { costOf, EFFORTS, ratesFor, withWrites } from './pricing'
+import { createMemory, folderName } from './project'
+import type { Memory } from './project'
 import {
   asCache,
   carryOver,
@@ -88,6 +93,9 @@ const turnCostsAtom = atom({ plugin: 'usage-pilot', key: 'turnCosts' } as const,
   shape: 'turns-1',
 })
 const bloatAtom = atom({ plugin: 'usage-pilot', key: 'bloat' } as const, null as Bloat | null, { shape: 'bloat-1' })
+const memoryAtom = atom({ plugin: 'usage-pilot', key: 'memory' } as const, null as MemoryInfo | null, {
+  shape: 'memory-1',
+})
 
 type Level = (typeof EFFORTS)[number]
 
@@ -100,43 +108,12 @@ const HOUR = 3_600_000
 const MINUTE = 60_000
 const LEDGER_KEY = 'ledger-v1'
 /** The version a device file names where the manifest cannot be read. */
-const VERSION = '1.0.0'
+const VERSION = '1.1.0'
+/** The tools Claude looks for things with. */
+const SEARCH_TOOLS = new Set(['Grep', 'Glob', 'LS'])
 /** How much of a resumed chat's transcript is read for its last reply: the end of it. */
 const TAIL = 256 * 1024
 const CONTINUE = 'Continue this work from the handoff a previous chat wrote:\n\n'
-
-const COMMANDS = [
-  {
-    name: 'tokens',
-    description: 'Usage Pilot: limits, cache timer, usage and cost stats, tips (export writes a CSV)',
-    argumentHint: '[export]',
-    immediate: true,
-  },
-  {
-    name: 'devices',
-    description: 'Usage Pilot: what each of your devices used, and syncing them',
-    argumentHint: '[sync | name <name> | forget <name>]',
-    immediate: true,
-  },
-  {
-    name: 'preflight',
-    description: 'Check a prompt before sending it: effort, plan, cost and an improved version',
-    argumentHint: '[prompt]',
-  },
-  {
-    name: 'handoff',
-    description: 'Write a handoff and continue in a fresh chat to save tokens',
-    argumentHint: '[what to focus on]',
-  },
-  { name: 'handoff-load', description: "Put this project's latest handoff into the prompt" },
-  { name: 'cache', description: 'Usage Pilot: is the prompt cache hot, and what a cold start would cost', immediate: true },
-  {
-    name: 'keepwarm',
-    description: 'Keep the prompt cache warm while idle (on/off)',
-    argumentHint: '[on|off]',
-    immediate: true,
-  },
-] as const
 
 type UsageRow = {
   model: string
@@ -176,6 +153,16 @@ type Actions = {
   sync(): Promise<void>
   devices(args: string): Promise<string>
   exportCsv(): Promise<string>
+  /** Today, the limits and the cache in one line, as /tokens answers. */
+  summary(): Promise<string>
+  /** /map: writes, shows or takes out the project map. */
+  map(args: string): Promise<string>
+  askNotes(): Promise<void>
+  /** Counts a finished tool call for the project memory. */
+  observe(call: Call, isSearch: boolean): void
+  /** A fresh chat in the same session: what belonged to the old one goes. */
+  cleared(): Promise<void>
+  afterTurn(): Promise<void>
 }
 
 export const register: Register = (on, options) => {
@@ -194,6 +181,8 @@ export const register: Register = (on, options) => {
     syncFolder: String(options.syncFolder ?? '').trim(),
     syncToken: String(options.syncToken ?? '').trim(),
     deviceName: String(options.deviceName ?? '').trim(),
+    projectMemory: String(options.projectMemory ?? 'suggest'),
+    memoryFolder: folderName(String(options.memoryFolder ?? 'memory')),
   }
   const helperModelId = opt.helperModel === 'haiku' ? 'claude-haiku-5-5' : opt.helperModel
   const prefsSnap = JSON.stringify({ k: opt.keepWarm, p: opt.preflight, b: opt.showBand })
@@ -219,12 +208,16 @@ export const register: Register = (on, options) => {
     t: number,
   ): Live {
     const rateLimits = limits.map(w => ({ kind: w.kind, percentUsed: w.percentUsed, resetsAt: w.resetsAt }))
-    const samples = [
-      ...l.samples,
-      ...rateLimits.map(w => ({ t, kind: w.kind, pct: w.percentUsed, resetsAt: w.resetsAt })),
-    ]
-      .filter(s => s.t > t - 3 * HOUR)
-      .slice(-150)
+    // A reading is kept when it moved, or a minute after the last one of its window: every request
+    // brings one, and a busy hour of them would push out the older readings a burn rate needs.
+    const fresh = rateLimits
+      .filter(w => {
+        const last = l.samples.findLast(s => s.kind === w.kind)
+
+        return !last || last.pct !== w.percentUsed || last.resetsAt !== w.resetsAt || t - last.t >= MINUTE
+      })
+      .map(w => ({ t, kind: w.kind, pct: w.percentUsed, resetsAt: w.resetsAt }))
+    const samples = [...l.samples, ...fresh].filter(s => s.t > t - 3 * HOUR).slice(-600)
 
     return {
       ...l,
@@ -263,7 +256,47 @@ export const register: Register = (on, options) => {
   // ============================================================ session
 
   on('session.start', async ($, e, next) => {
-    for (const command of COMMANDS) await $.command.register(command)
+    // Each by its own name, spelled out, so `claude plugin validate` reads which commands these hooks answer.
+    await $.command.register({
+      name: 'tokens',
+      description: 'Usage Pilot: limits, cache timer, usage and cost stats, tips (export writes a CSV)',
+      argumentHint: '[export]',
+      immediate: true,
+    })
+    await $.command.register({
+      name: 'devices',
+      description: 'Usage Pilot: what each of your devices used, and syncing them',
+      argumentHint: '[sync | name <name> | forget <name>]',
+      immediate: true,
+    })
+    await $.command.register({
+      name: 'map',
+      description: 'Usage Pilot: write the project map (CLAUDE.md and a memory folder) so Claude finds things without searching',
+      argumentHint: '[show | notes | remove]',
+      immediate: true,
+    })
+    await $.command.register({
+      name: 'preflight',
+      description: 'Check a prompt before sending it: effort, plan, cost and an improved version',
+      argumentHint: '[prompt]',
+    })
+    await $.command.register({
+      name: 'handoff',
+      description: 'Write a handoff and continue in a fresh chat to save tokens',
+      argumentHint: '[what to focus on]',
+    })
+    await $.command.register({ name: 'handoff-load', description: "Put this project's latest handoff into the prompt" })
+    await $.command.register({
+      name: 'cache',
+      description: 'Usage Pilot: is the prompt cache hot, and what a cold start would cost',
+      immediate: true,
+    })
+    await $.command.register({
+      name: 'keepwarm',
+      description: 'Keep the prompt cache warm while idle (on/off)',
+      argumentHint: '[on|off]',
+      immediate: true,
+    })
 
     let isPinging = false
     let isScanning = false
@@ -272,8 +305,6 @@ export const register: Register = (on, options) => {
     let lastScanAt = 0
     let preflightSeq = 0
     let isLedgerDirty = false
-    let budgetToastDay = ''
-    let budgetToastMonth = ''
     let isSyncing = false
     /** Set once a scan has finished: before that there is nothing true to publish. */
     let hasScanned = false
@@ -291,6 +322,8 @@ export const register: Register = (on, options) => {
     const storedLedger = (await $.store.get(LEDGER_KEY)) as { models?: string[]; rows?: number[][] } | undefined
     const ledger = { models: storedLedger?.models ?? [], rows: storedLedger?.rows ?? [] }
     const attachments = new Map<number, readonly PromptSubmitAttachment[]>()
+    /** The draft each check was started from with the Preflight button, by the check's id. */
+    const drafts = new Map<number, string>()
 
     const later = (fn: () => Promise<unknown>) => {
       $.clock.after(1, () => {
@@ -329,6 +362,17 @@ export const register: Register = (on, options) => {
       .read(`${$.plugin.root}/.claude-plugin/plugin.json`)
       .then(text => String((JSON.parse(text) as { version?: string }).version ?? VERSION))
       .catch(() => VERSION)
+    const memory: Memory = await createMemory($, {
+      mode: opt.projectMemory,
+      folder: opt.memoryFolder,
+      home,
+      notProjects: [home, await claudeDir()],
+      me,
+      isWindows: me.os === 'Windows',
+      show: async info => {
+        await update($, memoryAtom, () => info)
+      },
+    })
 
     type Found = { path: string; size: number; mtimeMs: number }
     /** Lists the transcripts under `dir`; false when a folder in it could not be listed. */
@@ -354,18 +398,27 @@ export const register: Register = (on, options) => {
 
     // ---------------------------------------------------------- devices
 
+    // What was said about the budgets, and for which day and month: kept across sessions, so a
+    // budget reached in the morning is not announced again by every chat that day.
+    const said = ((await $.store.get('budget-said')) ?? {}) as Record<string, string>
+    const sayOnce = (key: string, period: string, text: string) => {
+      if (said[key] === period) return
+      said[key] = period
+      $.ui.toast(text, { timeoutMs: 8_000 })
+      void $.store.set('budget-said', said).catch(() => undefined)
+    }
     const checkBudgets = (today: number, month: number, t: number, isEverywhere: boolean) => {
       const across = isEverywhere ? ' across your devices' : ''
-      const day = dayKey(t)
-      if (opt.dailyBudgetUsd > 0 && today >= opt.dailyBudgetUsd && budgetToastDay !== day) {
-        budgetToastDay = day
-        $.ui.toast(`Daily budget reached: ${usd(today)} of ${usd(opt.dailyBudgetUsd)} today${across} (API prices).`)
+      const check = (name: string, spent: number, budget: number, period: string, when: string) => {
+        if (!(budget > 0)) return
+        if (spent >= budget) {
+          sayOnce(`${name}-full`, period, `${name} budget reached: ${usd(spent)} of ${usd(budget)} ${when}${across} (API prices).`)
+        } else if (spent >= budget * 0.8) {
+          sayOnce(`${name}-near`, period, `${name} budget at ${Math.round((spent / budget) * 100)}%: ${usd(spent)} of ${usd(budget)} ${when}${across} (API prices).`)
+        }
       }
-      const thisMonth = monthKey(t)
-      if (opt.monthlyBudgetUsd > 0 && month >= opt.monthlyBudgetUsd && budgetToastMonth !== thisMonth) {
-        budgetToastMonth = thisMonth
-        $.ui.toast(`Monthly budget reached: ${usd(month)} of ${usd(opt.monthlyBudgetUsd)} this month${across} (API prices).`)
-      }
+      check('Daily', today, opt.dailyBudgetUsd, dayKey(t), 'today')
+      check('Monthly', month, opt.monthlyBudgetUsd, monthKey(t), 'this month')
     }
 
     /** Draws the devices from what is known now: this one's fresh rows and the others' last files. */
@@ -740,6 +793,10 @@ export const register: Register = (on, options) => {
       const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`
       await $.store.set(`handoff:${cwd}`, { text, at: t })
       await $.store.set('handoff:last', { text, at: t, cwd })
+      // Where the project has a map, the brief also goes into its memory folder: a chat on another
+      // machine that shares the folder finds it there.
+      const inProject = await memory.saveHandoff(text, t)
+      if (inProject) return inProject
       for (const path of [`${root}/handoffs/${slug}-${stamp}.md`, `${root}/handoff-${slug}.md`]) {
         try {
           await $.fs.write(path, text)
@@ -807,6 +864,16 @@ export const register: Register = (on, options) => {
       return prefs
     }
 
+    const askNotes = async (): Promise<void> => {
+      if (memory.info().status !== 'ready') {
+        $.ui.toast('There is no project map yet: /map writes one first.')
+        return
+      }
+      bypassOnce = true
+      await $.prompt.fill({ text: notesPrompt(opt.memoryFolder), mode: 'replace' })
+      $.ui.toast('The prompt is in the prompt box: check it and press Enter.')
+    }
+
     act = {
       later,
       runScan,
@@ -861,17 +928,29 @@ export const register: Register = (on, options) => {
           $.ui.toast('Type a prompt first, then press Preflight (or start it with ?? and press Enter).')
           return
         }
+        drafts.set(preflightSeq + 1, text)
         await startPreflight(text)
       },
       sendPreflight: async which => {
         const got = await pick(which)
         if (!got) return
         const effort = got.p.chosenEffort !== 'keep' ? got.p.chosenEffort : undefined
-        await update($, liveAtom, l => ({ ...l, pendingEffort: effort, pendingText: effort ? got.text : undefined }))
+        const at = await $.clock.now()
+        await update($, liveAtom, l => ({
+          ...l,
+          pendingEffort: effort,
+          pendingText: effort ? got.text : undefined,
+          pendingAt: effort ? at : undefined,
+        }))
         const files = attachments.get(got.p.id)
         attachments.delete(got.p.id)
-        bypassOnce = true
+        // The prompt goes out as this plugin's own, which the check below lets through by itself:
+        // nothing is left armed that would let the person's next prompt skip its check.
         await $.prompt.submit(files ? { text: got.text, attachments: files, asUser: true } : { text: got.text, asUser: true })
+        // A draft checked from the prompt box is sent now: it does not stay there to be sent twice.
+        const draft = drafts.get(got.p.id)
+        drafts.delete(got.p.id)
+        if (draft !== undefined && (await $.prompt.read()).text.trim() === draft) await $.prompt.fill({ text: '', mode: 'replace' })
       },
       editPreflight: async which => {
         const got = await pick(which)
@@ -880,6 +959,11 @@ export const register: Register = (on, options) => {
         await $.prompt.fill({ text: got.text, mode: 'replace' })
       },
       cancelPreflight: async () => {
+        const p = await read($, preflightAtom)
+        if (p) {
+          attachments.delete(p.id)
+          drafts.delete(p.id)
+        }
         await update($, preflightAtom, () => null)
         await $.ui.close({ id: PREFLIGHT })
       },
@@ -915,7 +999,10 @@ export const register: Register = (on, options) => {
       },
       loadHandoff: async () => {
         const cwd = await $.session.cwd()
-        const mine = (await $.store.get(`handoff:${cwd}`)) as { text?: string } | undefined
+        const stored = (await $.store.get(`handoff:${cwd}`)) as { text?: string; at?: number } | undefined
+        // The project's memory folder may hold a newer one, written on another machine.
+        const shared = await memory.readHandoff()
+        const mine = shared && shared.at >= (stored?.at ?? 0) ? shared : stored
         const last = (await $.store.get('handoff:last')) as { text?: string; cwd?: string } | undefined
         const text = mine?.text ?? last?.text
         if (!text) return 'No handoff saved yet. Run /handoff in the chat you want to continue.'
@@ -923,7 +1010,7 @@ export const register: Register = (on, options) => {
         await $.prompt.fill({ text: CONTINUE + text, mode: 'replace' })
 
         return mine?.text
-          ? 'Put the latest handoff for this folder in the prompt.'
+          ? `Put the latest handoff for this folder in the prompt${mine === shared ? ` (from ${opt.memoryFolder}/handoff.md)` : ''}.`
           : `Put the latest handoff (from ${basename(last?.cwd ?? '')}) in the prompt.`
       },
       setPrefs,
@@ -935,6 +1022,56 @@ export const register: Register = (on, options) => {
       sync,
       devices,
       exportCsv: exportUsage,
+      summary: async () => {
+        const t = await $.clock.now()
+        const l = await read($, liveAtom)
+        const hist = (await read($, allHistoryAtom)) ?? (await read($, historyAtom))
+        const cache = cacheState(l, t)
+        const parts = [
+          hist ? `today ${usd(hist.today.usd)}` : '',
+          `this chat ${usd(l.sessionUsd ?? l.ownUsd)}`,
+          ...l.rateLimits.map(w => `${windowShort(w.kind)} ${pct(w.percentUsed)}`),
+          l.contextPercent !== undefined ? `context ${pct(l.contextPercent)}` : '',
+          cache.hasCache ? `cache ${cache.isWarm ? `hot ${shortDur(cache.leftMs)}` : `cold ${coldDur(-cache.leftMs)}`}` : '',
+        ]
+
+        return parts.filter(Boolean).join(' · ')
+      },
+      map: async args => {
+        const verb = args.trim().toLowerCase()
+        if (verb === 'remove') return memory.remove()
+        if (verb === 'notes') {
+          await askNotes()
+
+          return memory.info().status === 'ready'
+            ? 'The prompt is in the prompt box: send it to have Claude write the notes.'
+            : 'There is no project map yet: run /map first.'
+        }
+        if (verb === 'show') {
+          later(async () => {
+            await $.ui.open({ id: STATS, title: 'Token stats' })
+            await update($, tabAtom, () => 'memory')
+          })
+          const m = memory.info()
+
+          return m.status === 'ready'
+            ? `Project map in ${m.file}: ≈ ${tok(m.tokens)} tokens${m.at ? `, written ${dayKey(m.at)}` : ''}; more in ${m.folder}/. This chat: ${m.searches} searches, ${m.reads} file reads.`
+            : m.status === 'unfit'
+              ? 'This folder is no project to map.'
+              : 'No project map here yet: /map writes one.'
+        }
+        if (verb) return 'Usage: /map (write or refresh), /map show, /map notes, /map remove.'
+
+        return memory.write()
+      },
+      askNotes,
+      observe: (call, isSearch) => memory.observe(call, isSearch),
+      cleared: async () => {
+        await update($, bloatAtom, () => null)
+        await update($, turnCostsAtom, () => [])
+        await memory.reset()
+      },
+      afterTurn: () => memory.flush(),
     }
 
     // Toggles made in the panes win until the settings themselves change.
@@ -981,14 +1118,20 @@ export const register: Register = (on, options) => {
     $.clock.after(3_000, () => {
       runScan().catch(() => undefined)
     })
+    $.clock.after(1_500, () => {
+      memory.load().catch(() => undefined)
+    })
 
     return next(e)
   })
 
   on('session.end', async ($, e, next) => {
     await act?.finish().catch(() => undefined)
+    await act?.afterTurn().catch(() => undefined)
     if (e.reason === 'clear') {
       hasSuggestedHandoff = false
+      // The old chat's context breakdown and turn costs say nothing about the new one.
+      await act?.cleared().catch(() => undefined)
       await update($, liveAtom, l => ({
         ...EMPTY_LIVE,
         model: l.model,
@@ -1029,6 +1172,8 @@ export const register: Register = (on, options) => {
       }
     }
     const percent = e.context.percent ?? 0
+    // After a compaction the context is small again: the next time it fills is worth a new word.
+    if (hasSuggestedHandoff && e.context.percent !== undefined && percent < opt.handoffAtPercent - 15) hasSuggestedHandoff = false
     if (!hasSuggestedHandoff && opt.handoffAtPercent > 0 && percent >= opt.handoffAtPercent) {
       hasSuggestedHandoff = true
       $.ui.toast(
@@ -1053,13 +1198,17 @@ export const register: Register = (on, options) => {
           l.pendingText !== undefined &&
           (e.text.trim() === l.pendingText.trim() || e.text.includes(l.pendingText.slice(0, 60)))
 
+        // An effort picked for a prompt that never ran (dropped, or cancelled) is let go after a while.
+        const isOver = isPicked || t - (l.pendingAt ?? 0) > 10 * MINUTE
+
         return {
           ...l,
           isTurnRunning: true,
           turnStartedAt: t,
           turnEffort: isPicked ? l.pendingEffort : undefined,
-          pendingEffort: isPicked ? undefined : l.pendingEffort,
-          pendingText: isPicked ? undefined : l.pendingText,
+          pendingEffort: isOver ? undefined : l.pendingEffort,
+          pendingText: isOver ? undefined : l.pendingText,
+          pendingAt: isOver ? undefined : l.pendingAt,
         }
       })
     }
@@ -1177,9 +1326,34 @@ export const register: Register = (on, options) => {
     act?.scheduleScan()
     // A short session may end before the next tick: keep what this turn used now.
     await act?.saveLedger().catch(() => undefined)
+    await act?.afterTurn().catch(() => undefined)
 
     return result
   })
+
+  // ============================================================ tools
+
+  // Project memory learns from what a chat touches: the files read and edited, the commands that
+  // worked. It only watches: the call goes on as it was, whatever happens here.
+  on('tool.call', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      const isError = result.deny !== undefined || result.isError === true
+      const call: Call =
+        e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write'
+          ? { tool: e.tool, path: e.file_path, isError }
+          : e.tool === 'NotebookEdit'
+            ? { tool: e.tool, path: e.notebook_path, isError }
+            : e.tool === 'Bash'
+              ? { tool: e.tool, command: e.command, isError }
+              : { tool: e.tool, isError }
+      act?.observe(call, SEARCH_TOOLS.has(e.tool))
+    } catch {
+      // nothing learned from this call
+    }
+
+    return result
+  }).catch(($, e, next) => next(e))
 
   // ============================================================ prompts
 
@@ -1211,7 +1385,8 @@ export const register: Register = (on, options) => {
       }
       const current = (await read($, liveAtom)).effort
       if (level && level !== current) {
-        await update($, liveAtom, l => ({ ...l, pendingEffort: level, pendingText: e.text }))
+        const at = await $.clock.now()
+        await update($, liveAtom, l => ({ ...l, pendingEffort: level, pendingText: e.text, pendingAt: at }))
         $.ui.toast(`Auto effort: ${level} for this prompt (session: ${current ?? 'default'}).`)
       }
       return next(e)
@@ -1221,7 +1396,8 @@ export const register: Register = (on, options) => {
     act.later(() => act?.startPreflight(prompt, files) ?? Promise.resolve())
 
     return { drop: 'Preflight is checking this prompt: pick what to send in the Preflight pane.' }
-  })
+    // A check that fails must never hold a prompt back: it goes on as typed.
+  }).catch(($, e, next) => next(e))
 
   // ============================================================ commands
 
@@ -1230,7 +1406,13 @@ export const register: Register = (on, options) => {
       return { text: act ? await act.exportCsv() : 'Usage Pilot is still starting.' }
     }
     act?.later(() => act?.openStats() ?? Promise.resolve())
-    return { text: 'Opened Token stats.' }
+    const summary = (await act?.summary().catch(() => '')) ?? ''
+
+    return { text: `Opened Token stats.${summary ? ` ${summary[0]?.toUpperCase()}${summary.slice(1)}.` : ''}` }
+  })
+
+  on('command.run', { command: 'map' }, async ($, e) => {
+    return { text: act ? await act.map(e.args) : 'Usage Pilot is still starting.' }
   })
 
   on('command.run', { command: 'devices' }, async ($, e) => {
@@ -1294,7 +1476,13 @@ export const register: Register = (on, options) => {
       read($, prefsAtom),
       read($, scanningAtom),
     ])
-    const [bloat, allHist, devices] = await Promise.all([read($, bloatAtom), read($, allHistoryAtom), read($, devicesAtom)])
+    const [bloat, allHist, devices, memory, turns] = await Promise.all([
+      read($, bloatAtom),
+      read($, allHistoryAtom),
+      read($, devicesAtom),
+      read($, memoryAtom),
+      read($, turnCostsAtom),
+    ])
 
     return statsView(
       $.ui.resolve(e),
@@ -1312,6 +1500,8 @@ export const register: Register = (on, options) => {
         monthlyBudget: opt.monthlyBudgetUsd,
         keepWarmMinutes: opt.keepWarmMinutes,
         bloat,
+        memory,
+        turns,
       },
       {
         setTab: key => {
@@ -1334,6 +1524,17 @@ export const register: Register = (on, options) => {
             const done = await act?.exportCsv()
             if (done) $.ui.toast(done)
           }),
+        writeMap: () =>
+          act?.later(async () => {
+            const done = await act?.map('')
+            if (done) $.ui.toast(done, { timeoutMs: 8_000 })
+          }),
+        removeMap: () =>
+          act?.later(async () => {
+            const done = await act?.map('remove')
+            if (done) $.ui.toast(done, { timeoutMs: 8_000 })
+          }),
+        askNotes: () => act?.later(() => act?.askNotes() ?? Promise.resolve()),
       },
     )
   })

@@ -8,7 +8,7 @@
     {
       "name": "usage-pilot",
       "source": "./",
-      "description": "Live limits and cache timer, cost per reply, usage per device, token and cost stats, keep-warm, preflight and auto effort, context breakdown, handoff."
+      "description": "Live limits and cache timer, cost per reply, a project map in CLAUDE.md, usage per device, token and cost stats, keep-warm, preflight and auto effort, context breakdown, handoff."
     }
   ]
 }

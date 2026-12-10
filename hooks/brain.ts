@@ -1,6 +1,6 @@
 // The prompts this mod sends, how it reads their answers, and the advice it gives.
 
-import type { Bloat, BloatItem, Devices, History, LimitSample, Live } from '../types'
+import type { Bloat, BloatItem, Devices, History, LimitSample, Live, MemoryInfo } from '../types'
 import { change, coldDur, dur, pct, shortDur, tok, usd, weekdayName, windowName } from './fmt'
 import { contextCost, ratesFor } from './pricing'
 
@@ -141,8 +141,24 @@ export function cacheState(
   return { isWarm, isCooling: isWarm && leftMs <= coolingMs(live.ttlMs), leftMs, hasCache }
 }
 
-export function tips(live: Live, hist: History | null, now: number, devices: Devices | null = null): string[] {
+export function tips(
+  live: Live,
+  hist: History | null,
+  now: number,
+  devices: Devices | null = null,
+  memory: MemoryInfo | null = null,
+): string[] {
   const out: string[] = []
+  if (memory?.status === 'none') {
+    const spent = memory.searches + memory.reads
+    out.push(
+      (spent >= 12
+        ? `**This chat spent ${memory.searches} searches and ${memory.reads} file reads finding things**, and the project has no map. `
+        : '**This project has no map.** ') +
+        'Run /map: it writes the stack, the commands, the layout and an index of the files into CLAUDE.md and a memory folder, ' +
+        'so Claude goes straight to a file instead of searching. It takes no model call.',
+    )
+  }
   const ttl = ttlOf(live)
   const ctx = live.contextTokens ?? 0
   const { warm, cold } = contextCost(ctx, live.model, ttl)

@@ -1,8 +1,9 @@
 import type { ElementTable } from 'claude-code'
 
-import type { Bloat, Devices, Handoff, History, HistoryRow, Live, Preflight, Prefs } from '../types'
+import type { Bloat, Devices, Handoff, History, HistoryRow, Live, MemoryInfo, Preflight, Prefs, TurnTag } from '../types'
 import { burnRate, cacheSavings, cacheState, hitRate, projectAtReset, tips, trendLine, ttlOf } from './brain'
-import { ago, clock, coldDur, dur, pct, shortDur, tok, usd, weekdayName, windowName, windowShort, windowMs } from './fmt'
+import { ago, clock, coldDur, dayKey, dur, pct, shortDur, tok, usd, weekdayName, windowName, windowShort, windowMs } from './fmt'
+import { END, START } from './memory'
 import { contextCost, EFFORTS, estimateTurn, modelLabel } from './pricing'
 
 type UI = ElementTable
@@ -87,6 +88,9 @@ export type StatsActions = {
   sync(): void
   toggleScope(): void
   exportCsv(): void
+  writeMap(): void
+  removeMap(): void
+  askNotes(): void
 }
 
 export type StatsData = {
@@ -105,11 +109,15 @@ export type StatsData = {
   monthlyBudget: number
   keepWarmMinutes: number
   bloat: Bloat | null
+  memory: MemoryInfo | null
+  /** The chat's finished turns, oldest first. */
+  turns: readonly TurnTag[]
 }
 
 const TABS: readonly (readonly [string, string])[] = [
   ['now', 'Now'],
   ['context', 'Context'],
+  ['memory', 'Memory'],
   ['devices', 'Devices'],
   ['days', 'Days'],
   ['weeks', 'Weeks'],
@@ -196,6 +204,20 @@ function listTable(rows: readonly HistoryRow[], first: string, withLast: boolean
 
 const cellText = (text: string) => text.replace(/\|/g, '/')
 
+/** The chat's latest turns, newest first: what each cost and how well it hit the cache. */
+function turnsTable(turns: readonly TurnTag[]): string {
+  const max = Math.max(0, ...turns.map(t => t.usd))
+  const head = '| Turn ended | Took | Requests | Cache hit | Cost | |\n|---|--:|--:|--:|--:|---|'
+  const lines = [...turns]
+    .reverse()
+    .map(
+      t =>
+        `| ${clock(t.at)}${t.effort ? ` · ${t.effort}` : ''} | ${dur(t.ms)} | ${t.steps} | ${Math.round(t.hit * 100)}% | ${usd(t.usd)} | ${bar(t.usd, max, 8)} |`,
+    )
+
+  return [head, ...lines].join('\n')
+}
+
 export function statsView(ui: UI, d: StatsData, act: StatsActions) {
   const { Box, Text, Button, Markdown } = ui
   const shared = isShared(d.devices)
@@ -258,7 +280,8 @@ export function statsView(ui: UI, d: StatsData, act: StatsActions) {
         </Box>
       )}
       {d.tab === 'context' && contextView(ui, d, act)}
-      {d.tab === 'tips' && <Markdown text={tips(d.live, d.hist, d.now, d.devices).map(t => `- ${t}`).join('\n')} />}
+      {d.tab === 'memory' && memoryView(ui, d, act)}
+      {d.tab === 'tips' && <Markdown text={tips(d.live, d.hist, d.now, d.devices, d.memory).map(t => `- ${t}`).join('\n')} />}
       {FROM_HISTORY.has(d.tab) && !hist && <Text dimColor>Reading your transcripts…</Text>}
       <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
         <Button key="rescan" label={d.scanning ? 'Scanning…' : 'Rescan transcripts'} onPress={() => act.rescan()} />
@@ -397,7 +420,7 @@ function patternsView(ui: UI, hist: History) {
 }
 
 function nowView(ui: UI, d: StatsData, act: StatsActions) {
-  const { Box, Text, Progress, Button } = ui
+  const { Box, Text, Progress, Button, Markdown } = ui
   const { live, hist, now } = d
   const ttl = ttlOf(live)
   const ctx = live.contextTokens ?? 0
@@ -517,6 +540,7 @@ function nowView(ui: UI, d: StatsData, act: StatsActions) {
           {`Last turn: ${usd(live.lastTurn.usd)} · ${live.lastTurn.steps} requests · ${dur(live.lastTurn.ms)} · out ${tok(live.lastTurn.output)}`}
         </Text>
       )}
+      {d.turns.length > 1 && <Markdown text={turnsTable(d.turns.slice(-5))} />}
       {live.lastMiss && (
         <Text color="warning">
           {`Last cold start ${clock(live.lastMiss.at)}: re-wrote ${tok(live.lastMiss.tokens)} tokens ` +
@@ -780,6 +804,86 @@ function contextView(ui: UI, d: StatsData, act: StatsActions) {
       {b.items.length > 0 && <Markdown text={items} />}
       {advice.length > 0 && <Markdown text={advice.map(a => `- ${a}`).join('\n')} />}
       <Button key="ctx-measure" label="Measure again" onPress={() => act.measure()} />
+    </Box>
+  )
+}
+
+// ---------------------------------------------------------------- memory tab
+
+function memoryView(ui: UI, d: StatsData, act: StatsActions) {
+  const { Box, Text, Button, Markdown } = ui
+  const m = d.memory
+  if (!m) return <Text dimColor>Reading this project…</Text>
+  if (m.status === 'unfit') {
+    return <Text dimColor>This folder is no project to map. Open Claude Code in a project folder, then /map writes its map.</Text>
+  }
+  const perRequest = contextCost(m.tokens, d.live.model, ttlOf(d.live)).warm
+  const found = `${m.searches} search${m.searches === 1 ? '' : 'es'} and ${m.reads} file read${m.reads === 1 ? '' : 's'}`
+  const shown = (m.block ?? '').replace(START, '').replace(END, '').trim()
+  const tick = (text: string) => '`' + text + '`'
+
+  return (
+    <Box flexDirection="column" rowGap={1}>
+      <Text bold>{`Project memory: ${m.name}`}</Text>
+      {m.status === 'none' && (
+        <Markdown
+          text={[
+            `This project has no map yet. **Write project map** (or ${tick('/map')}) reads the project's own files, with no model call, and writes:`,
+            `- a short block in ${tick(m.file)}, which every chat starts with: the stack, the commands, the layout, the key files;`,
+            `- ${tick(`${m.folder}/index.md`)}: every folder, and each source file with what it defines;`,
+            `- ${tick(`${m.folder}/tools.md`)}: where the tools are installed on this machine;`,
+            `- ${tick(`${m.folder}/notes.md`)}: for decisions and gotchas, which Claude adds to.`,
+            '',
+            'Claude then goes straight to a file instead of searching for it. In a CLAUDE.md you already have, nothing outside that block is changed.',
+          ].join('\n')}
+        />
+      )}
+      {m.status === 'writing' && <Text dimColor>Reading the project and writing its map…</Text>}
+      {m.status === 'error' && <Text color="error">{`The map could not be written: ${m.error ?? 'unknown'}.`}</Text>}
+      {m.status === 'ready' && (
+        <Text>
+          {`${m.file} holds the map${m.at ? `, written ${dayKey(m.at)}` : ''}: ≈ ${tok(m.tokens)} tokens that every request re-reads` +
+            (perRequest >= 0.0001 ? ` (≈ $${perRequest.toFixed(4)} a request while cached)` : '') +
+            '. One search it saves costs more.' +
+            (m.files !== undefined ? ` The index in ${m.folder}/ covers ${m.files} files.` : '')}
+        </Text>
+      )}
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+        <Button
+          key="mem-write"
+          label={m.status === 'writing' ? 'Writing…' : m.status === 'ready' ? 'Refresh map' : 'Write project map'}
+          variant={m.status === 'none' ? 'primary' : 'secondary'}
+          onPress={() => act.writeMap()}
+        />
+        {m.status === 'ready' && <Button key="mem-notes" label="Have Claude add notes…" onPress={() => act.askNotes()} />}
+        {m.status === 'ready' && <Button key="mem-remove" label="Take out of CLAUDE.md" onPress={() => act.removeMap()} />}
+      </Box>
+      {m.status === 'ready' && (
+        <Text dimColor>
+          {`"Have Claude add notes" puts a prompt in the prompt box: Claude reads the central files once and writes how the project fits together into ${m.folder}/notes.md. That turn costs tokens; later chats save them.`}
+        </Text>
+      )}
+      <Text dimColor>
+        {`This chat: ${found} to find things.` +
+          (m.status === 'none' && m.searches + m.reads >= 12 ? ' A map would have answered some of them.' : '')}
+      </Text>
+      {(m.topFiles.length > 0 || m.topCommands.length > 0) && (
+        <Markdown
+          text={[
+            'Learned from chats in this project (kept on this machine, and put in the map when it is written):',
+            m.topFiles.length ? `- **Worked on most:** ${m.topFiles.map(tick).join(' · ')}` : '',
+            m.topCommands.length ? `- **Commands that worked:** ${m.topCommands.map(tick).join(' · ')}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')}
+        />
+      )}
+      {shown !== '' && (
+        <Box flexDirection="column" borderStyle="round" paddingX={1}>
+          <Text dimColor>{`In ${m.file}`}</Text>
+          <Markdown text={shown} />
+        </Box>
+      )}
     </Box>
   )
 }

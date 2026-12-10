@@ -1,7 +1,7 @@
 {
   "name": "usage-pilot",
-  "version": "1.0.0",
-  "description": "Use Claude more efficiently: live limits and cache timer, cost per reply, what each of your devices used, in-depth token and cost stats, keep-warm, preflight and auto effort, context breakdown and handoff to a fresh chat.",
+  "version": "1.1.0",
+  "description": "Use Claude more efficiently: live limits and cache timer, cost per reply, a project map in CLAUDE.md so Claude finds files and tools without searching, usage per device, in-depth token and cost stats, keep-warm, preflight and auto effort, context breakdown and handoff to a fresh chat.",
   "author": {
     "name": "Schattiges"
   },
@@ -17,7 +17,9 @@
     "devices",
     "sync",
     "effort",
-    "handoff"
+    "handoff",
+    "project memory",
+    "CLAUDE.md"
   ],
   "types": "./types/index.d.ts",
   "network": {
@@ -96,6 +98,23 @@
       "title": "Suggest a handoff when the context is this full (%)",
       "description": "0 turns the suggestion off.",
       "default": 60
+    },
+    "projectMemory": {
+      "type": "string",
+      "title": "Project memory",
+      "description": "A short project map in CLAUDE.md plus a memory folder (file index, tool locations, notes), so Claude finds things without searching. suggest: a one-time hint per project, written when you run /map. auto: written and refreshed weekly by itself. off: only /map.",
+      "default": "suggest",
+      "options": [
+        "suggest",
+        "auto",
+        "off"
+      ]
+    },
+    "memoryFolder": {
+      "type": "string",
+      "title": "Project memory: folder name",
+      "description": "The folder inside each project that holds index.md, tools.md, notes.md and the latest handoff. tools.md names paths on your machine: add it to .gitignore if the project is public.",
+      "default": "memory"
     },
     "showBand": {
       "type": "boolean",
