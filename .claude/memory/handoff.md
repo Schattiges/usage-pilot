@@ -1,6 +1,6 @@
 # Handoff
 
-Rewritten at the end of each session that changed the repository. Last: 2026-12-10, version 1.2.0, branch `claude/inspiring-hawking-xrdxxl` (not merged to `main`, no pull request).
+Rewritten at the end of each session that changed the repository. Last: 2026-12-10, version 1.2.0, released: `main` was fast-forwarded to it (the marketplace installs from `main`). The repository has no tags and no GitHub releases; 1.0.0 was released the same way.
 
 ## State
 
@@ -20,4 +20,4 @@ The owner saw different totals per device ("$3 here, $4000 there"). Each device 
 ## Next, if asked
 
 - Package `usage-pilot.plugin` for Cowork (the plugin-authoring skill's packaging steps; exclude `.git`, `.claude`).
-- Merge to `main` / tag a release.
+- A tag or a GitHub release, if the owner wants one (none exists yet).
