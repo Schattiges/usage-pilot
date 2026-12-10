@@ -9,6 +9,7 @@ import {
   docRows,
   exportCsv,
   fitPart,
+  hostHome,
   identify,
   nextDoc,
   rename,
@@ -401,4 +402,87 @@ test('a device file from outside is read as usage and nothing else', async () =>
   expect(odd.parts.odd?.rows.length).toBe(1)
   expect(odd.folded).toEqual({ b: H })
   expect(summarizeDevices(devicesOf(docs, DESK, 'desk', usage(1, 1, 1), NOW), 'desk', NOW, WINDOWS).all.today.usd).toBe(2)
+})
+
+test('Cowork is a device of its own on each computer, whatever its machine calls itself', async () => {
+  const machine = (env: Record<string, string>, store = new Map<string, unknown>()) =>
+    ({
+      env: { get: async (name: string) => env[name] },
+      fs: { read: async () => 'the-same-id-in-every-image\n' },
+      session: { info: async () => ({ platform: 'linux' }) },
+      store: { get: async (key: string) => store.get(key), set: async (key: string, value: unknown) => void store.set(key, value) },
+    }) as never
+  // Every Cowork machine has the same name, home and machine id: none of them tells two computers apart.
+  const vm = { CLAUDE_CODE_ENTRYPOINT: 'local-agent', HOSTNAME: 'claude', HOME: '/sessions/abc' }
+  const desk = { ...vm, CLAUDE_CODE_WORKSPACE_HOST_PATHS: '["C:\\\\Users\\\\Ann\\\\Documents\\\\Work"]' }
+  const mac = { ...vm, CLAUDE_CODE_WORKSPACE_HOST_PATHS: '/Users/ann/Projects/site' }
+
+  const kept = new Map<string, unknown>()
+  const first = await identify(machine(desk, kept), '')
+  expect([first.me.kind, first.me.os, first.me.name]).toEqual(['cowork', 'Cowork', 'Cowork'])
+  expect(first.me.id.startsWith('cowork-')).toBe(true)
+  // Its part is named after the plugin's store: the same store, the same part, in any task and any folder.
+  expect(first.writer.startsWith('w-')).toBe(true)
+  const other = { ...vm, HOME: '/sessions/xyz', CLAUDE_CODE_WORKSPACE_HOST_PATHS: 'C:/Users/Ann/Desktop' }
+  const again = await identify(machine(other, kept), '')
+  expect([again.me.id, again.writer]).toEqual([first.me.id, first.writer])
+  // A store that did not last starts a new part of the same device, so nothing is counted twice.
+  const fresh = await identify(machine(desk), '')
+  expect(fresh.me.id).toBe(first.me.id)
+  expect(fresh.writer === first.writer).toBe(false)
+
+  // Another computer's Cowork is another device; with no folder to go by, all share one.
+  expect((await identify(machine(mac), '')).me.id === first.me.id).toBe(false)
+  expect((await identify(machine(vm), '')).me.id).toBe('cowork')
+  expect((await identify(machine({ CLAUDE_CODE_USE_COWORK_PLUGINS: '1', HOSTNAME: 'claude' }), '')).me.kind).toBe('cowork')
+  // A name still can be given.
+  expect((await identify(machine(desk), 'Cowork at home')).me.name).toBe('Cowork at home')
+
+  expect(hostHome('C:\\Users\\Ann\\Documents')).toBe('c:/users/ann')
+  expect(hostHome('["/home/ann/work","/tmp/x"]')).toBe('/home/ann')
+  expect(hostHome('/mnt/data')).toBe('')
+})
+
+test('Cowork tasks share one file, a part each, and a file from Cowork is read as one', async () => {
+  const { files, $ } = disk()
+  const COWORK: DeviceInfo = { id: 'cowork-1a2b', name: 'Cowork', kind: 'cowork', os: 'Cowork' }
+  await syncOnce($, FOLDER, { docs: [] }, COWORK, 'w-one', usage(3, 2, 2), NOW, '1.1.0')
+  const docs = await syncOnce($, FOLDER, { docs: [] }, COWORK, 'w-two', usage(1, 1, 1), NOW, '1.1.0')
+  expect(docs.length).toBe(1)
+  const doc = JSON.parse(files.get('/drive/usage-pilot/usage-pilot-cowork-1a2b.json') ?? '{}') as DeviceDoc
+  expect([doc.kind, Object.keys(doc.parts).sort()]).toEqual(['cowork', ['w-one', 'w-two']])
+  expect(sum(docRows(docs[0] as DeviceDoc), 2)).toBe(3)
+  // A task with nothing to add leaves the shared file alone.
+  const before = files.get('/drive/usage-pilot/usage-pilot-cowork-1a2b.json')
+  await syncOnce($, FOLDER, { docs: [] }, COWORK, 'w-three', EMPTY, NOW + HOUR, '1.1.0')
+  expect(files.get('/drive/usage-pilot/usage-pilot-cowork-1a2b.json')).toBe(before)
+})
+
+test('two devices that each made a gist at the same moment settle on the older one', async () => {
+  const hub = github()
+  const target: Target = { kind: 'gist', token: 'good' }
+  // The laptop listed the gists before the desk's showed up, and made its own.
+  const laptop: GistState = { docs: [] }
+  await syncOnce(hub.$, target, laptop, LAPTOP, 'laptop', usage(2, 2, 1), NOW, '1.1.0')
+  expect(laptop.id).toBe('g1')
+  const desk = nextDoc(undefined, DESK, 'desk', fitPart(usage(1, 4, 3), NOW), NOW, '1.1.0')
+  hub.gists.push({
+    id: 'g0',
+    created_at: '2026-11-09',
+    files: { 'usage-pilot-sync.md': { content: 'note' }, 'usage-pilot-desk.json': { content: JSON.stringify(desk) } },
+  })
+
+  // At its next sync the laptop finds the older gist, moves there and meets the desk.
+  const docs = await syncOnce(hub.$, target, laptop, LAPTOP, 'laptop', usage(2, 2, 1), NOW + 60_000, '1.1.0')
+  expect(laptop.id).toBe('g0')
+  expect(docs.map(d => d.name).sort()).toEqual(['Desk', 'Laptop'])
+  const files = hub.gists.find(g => g.id === 'g0')?.files ?? {}
+  expect(Object.keys(files).sort()).toEqual(['usage-pilot-desk.json', 'usage-pilot-laptop.json', 'usage-pilot-sync.md'])
+
+  // A device that found the gist, and made none, does not look again.
+  hub.log.length = 0
+  const phone: GistState = { docs: [] }
+  await syncOnce(hub.$, target, phone, { ...DESK, id: 'phone', name: 'Phone' }, 'phone', usage(1, 1, 1), NOW, '1.1.0')
+  await syncOnce(hub.$, target, phone, { ...DESK, id: 'phone', name: 'Phone' }, 'phone', usage(1, 1, 1), NOW + 60_000, '1.1.0')
+  expect(hub.log.filter(line => line === 'GET /gists').length).toBe(1)
 })

@@ -1,6 +1,6 @@
 # Usage Pilot
 
-A Claude Code plugin for using Claude more efficiently. It shows what your tokens cost and how much of your limits is left, on this device and on every other device you use; tells you whether the prompt cache is warm and keeps it warm; checks or auto-picks the effort before you send; shows what fills your context; and hands a long chat off to a fresh one.
+A plugin for Claude Code and Cowork for using Claude more efficiently. It shows what your tokens cost and how much of your limits is left, on this device and on every other device you use, Cowork and cloud sessions included; tells you whether the prompt cache is warm and keeps it warm; checks or auto-picks the effort before you send; shows what fills your context; and hands a long chat off to a fresh one.
 
 ## Install
 
@@ -17,6 +17,14 @@ claude plugin install usage-pilot --marketplace Schattiges/usage-pilot
 ```
 
 **Claude desktop app (Code tab)**: click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `Schattiges/usage-pilot`, then **Add plugin**.
+
+**Cowork**: add it the way you add any plugin there: from the marketplace `Schattiges/usage-pilot` where the app offers **Add marketplace**, or as a plugin file, which is this folder zipped with `.claude-plugin/` at its top and named `usage-pilot.plugin`:
+
+```bash
+zip -r ../usage-pilot.plugin . -x '.git/*'
+```
+
+See [Cowork](#cowork) for what differs there.
 
 **From a local folder** (development): `claude --plugin-dir <folder>`, or add the folder to `CLAUDE_CODE_PLUGIN_DIRS` in the `env` block of `~/.claude/settings.json` so every session loads it.
 
@@ -61,7 +69,13 @@ Then **Send improved**, **Send mine**, **Edit improved**, **Edit mine** or **Can
 
 Your limits are shared by every device you use Claude on, but each device only knows its own usage. Turn on device sync and each one shows them all: the **Devices** tab, the usage bar, budgets that count every device, and an **all devices** view of the Days, Weeks, Months, Patterns and Models tabs (one button switches back to this device alone).
 
-Each device writes one small file of its own and reads the others'. Nothing else is needed: no server, no account. Pick **one** way and set it on every device, in `/config` or the plugin's options:
+Each device writes one small file of its own and reads the others'. Nothing else is needed: no server, no account. Pick **one** way and give it to every device. Three places take it, whichever the app you are in has:
+
+- the field on the **Devices** tab: paste the token or the folder and press Enter,
+- `/devices link <token or folder>`,
+- the plugin's settings (`/config` or the plugin's options), which come first where both are set.
+
+It syncs at once and says how many other devices it found.
 
 **A shared folder.** Set **Device sync: shared folder** to a folder your cloud drive already keeps in sync, for example `~/OneDrive/usage-pilot`, `~/Library/Mobile Documents/com~apple~CloudDocs/usage-pilot` (iCloud Drive), a Dropbox or Google Drive folder, or one Syncthing shares. The folder is made if it is missing.
 
@@ -71,20 +85,32 @@ Each device writes one small file of its own and reads the others'. Nothing else
 2. Under **Account permissions** set **Gists** to **Read and write**. It needs no repository access.
 3. Paste the same token into the setting on each device.
 
-The first device makes a private gist named "Usage Pilot device sync"; the others find it from the token alone. The token is kept in your system's secure storage.
+The first device makes a private gist named "Usage Pilot device sync"; the others find it from the token alone. A token set in the plugin's settings is kept in your system's secure storage; one pasted in the Devices tab or given to `/devices link` is kept in the plugin's own store on that device, as plain text, and `/devices link` shows it in that chat. Give the token no permission but Gists.
 
-A folder wins where both are set. A device publishes a few minutes after its usage changes and looks for the others' news every quarter hour; **Sync now** or `/devices sync` does both at once.
+The token works everywhere: every computer, Cowork and cloud sessions. A folder works on computers only. A folder wins where both are set, except in Cowork, which cannot reach it and uses the token. A device publishes a few minutes after its usage changes and looks for the others' news every quarter hour; **Sync now** or `/devices sync` does both at once.
 
 | Command | What it does |
 |---|---|
 | `/devices` | Open the Devices tab and answer with today's usage per device |
 | `/devices sync` | Sync now |
+| `/devices link <token or folder>` | Set where the devices meet, on this device, and sync |
+| `/devices unlink` | Take that back: this device stops publishing and reading |
 | `/devices name <name>` | Rename this device (the default is the computer's name) |
 | `/devices forget <name>` | Remove a device you no longer use |
 
 **What is shared**: token counts, costs, model ids, the device's name and operating system, by hour. **What is not**: prompts, replies, file names, paths, project names. The files hold nothing that is not in the stats pane's numbers, and they stay in your own folder or your own GitHub account.
 
-A device is told apart by what the machine calls itself (its machine id on Linux, its computer name on Windows) and your home folder, so reinstalling the plugin keeps it one device; where the system gives neither, as on most Macs, an id is drawn once and kept. Two Windows machines with the same computer name and the same user folder would count as one: rename one of them in Windows. Cloud sessions run on machines that last one session; all of them count as one device, "Cloud sessions", and each publishes right after a turn and once more when it ends.
+A device is told apart by what the machine calls itself (its machine id on Linux, its computer name on Windows) and your home folder, so reinstalling the plugin keeps it one device; where the system gives neither, as on most Macs, an id is drawn once and kept. Two Windows machines with the same computer name and the same user folder would count as one: rename one of them in Windows. Cloud sessions run on machines that last one session; all of them count as one device, "Cloud sessions", and each publishes right after a turn and once more when it ends. A cloud session forgets a token pasted into it when it ends: set it in the plugin's settings there.
+
+## Cowork
+
+Cowork runs in a machine of its own inside your computer. That changes three things:
+
+- **Cowork is a device of its own.** It shows as "Cowork" beside the computer it runs on, one per computer, so you see what Cowork used and what Claude Code used there. The computers are told apart by the home folder of the folders you gave Cowork; `/devices name <name>` names one.
+- **Use the GitHub token.** Cowork's machine cannot reach your cloud drive, so a sync folder does not work there. Paste the token into the field on the Devices tab. A folder set for the computer can stay: Cowork leaves it alone and uses the token.
+- **History is the plugin's own log.** Cowork keeps no Claude Code transcripts, so the stats count from the day the plugin was added, from every request it saw. Tasks that run side by side all add to it.
+
+You can also just ask: "how much have I used today?" Claude reads the numbers from the plugin and answers. Where the app draws no pane, `/tokens` answers with the numbers as text.
 
 ## Commands
 
@@ -92,7 +118,7 @@ A device is told apart by what the machine calls itself (its machine id on Linux
 |---|---|
 | `/tokens` | Open the stats pane |
 | `/tokens export` | Write usage per day, device and model to a CSV file |
-| `/devices [sync \| name <name> \| forget <name>]` | What each device used; sync, rename or remove one |
+| `/devices [sync \| link <token or folder> \| unlink \| name <name> \| forget <name>]` | What each device used; sync, link, rename or remove one |
 | `/preflight [prompt]` | Check a prompt (or the draft in the prompt box) |
 | `/handoff [focus]` | Write a handoff |
 | `/handoff-load` | Put this folder's latest handoff in the prompt |
@@ -105,11 +131,11 @@ In `/config` or the plugin's options: cache lifetime (`auto`, `5m`, `1h`), keep-
 
 ## Privacy
 
-Usage Pilot runs inside Claude Code on your machine and sends nothing anywhere by itself.
+Usage Pilot runs inside Claude Code or Cowork on your machine and sends nothing anywhere by itself.
 
 - It reads Claude Code's transcripts for the usage figures the API reported. It keeps sums per hour, model, folder and chat in its own store under your Claude Code configuration folder.
 - Preflight, auto effort, handoff and keep-warm call Claude through your own session, as any prompt does.
-- Device sync is off until you set a folder or a token. It then writes the file described under [Devices](#devices) to that folder, or to a private gist through `api.github.com`, the only host the plugin talks to.
+- Device sync is off until you give it a folder or a token. It then writes the file described under [Devices](#devices) to that folder, or to a private gist through `api.github.com`, the only host the plugin talks to.
 
 ## Good to know
 

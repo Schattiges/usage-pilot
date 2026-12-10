@@ -155,12 +155,22 @@ export type Devices = {
   error?: string
   /** When the last successful sync finished. */
   syncedAt: number
+  /** True where the token or folder was given on this device (the Devices tab, /devices link), not in the plugin's settings. */
+  isLinkedHere?: boolean
+  /** True in Cowork, which runs in a machine of its own inside the computer. */
+  isCowork?: boolean
   rows: DeviceRow[]
   all: { today: Bucket; week: Bucket; month: Bucket; total: Bucket; windows: Record<string, Bucket> }
 }
 
 /** This device as the sync names it. */
-export type DeviceInfo = { id: string; name: string; kind: string; os: string }
+export type DeviceInfo = {
+  id: string
+  name: string
+  /** `device` (a computer), `cloud` (every cloud session) or `cowork` (Cowork on one computer). */
+  kind: string
+  os: string
+}
 
 // ------------------------------------------------------------ panes
 

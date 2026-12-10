@@ -356,6 +356,42 @@ export function cacheLine(live: Live, now: number): string {
   return `${state}${saved >= 0.01 ? ` · saved ${usd(saved)} so far` : ''}${misses}.`
 }
 
+/**
+ * The usage in a few lines of plain text: what `/tokens` answers where no pane
+ * is drawn, and what Claude reads when asked in words (Cowork).
+ */
+export function usageReport(live: Live, hist: History | null, devices: Devices | null, now: number): string {
+  const lines: string[] = []
+  const limits = live.rateLimits.map(w => {
+    const resets = w.resetsAt ? Date.parse(w.resetsAt) : NaN
+
+    return `${windowName(w.kind)} ${pct(w.percentUsed)}${Number.isFinite(resets) ? `, resets in ${dur(resets - now)}` : ''}`
+  })
+  lines.push(limits.length ? `Limits: ${limits.join(' · ')}.` : 'Limits: no reading yet.')
+  if (live.contextPercent !== undefined) lines.push(`Context: ${pct(live.contextPercent)} full (${tok(live.contextTokens)} tokens).`)
+  lines.push(cacheLine(live, now))
+  lines.push(`This chat: ${usd(live.sessionUsd ?? live.ownUsd)} in ${live.steps} request${live.steps === 1 ? '' : 's'}.`)
+  const isEverywhere = devices !== null && devices.target !== 'off' && devices.rows.length > 1
+  if (hist) {
+    lines.push(
+      `${isEverywhere ? 'This device' : 'Usage'}: today ${usd(hist.today.usd)} · this week ${usd(hist.week.usd)} · this month ${usd(hist.month.usd)} · all time ${usd(hist.total.usd)}.`,
+    )
+  } else {
+    lines.push('History is still being read.')
+  }
+  if (devices && isEverywhere) {
+    const each = devices.rows.map(r => `${r.name}${r.isThis ? ' (this)' : ''} ${usd(r.today.usd)} today, ${usd(r.month.usd)} in 30 days`)
+    lines.push(`Devices: ${each.join(' · ')} · all ${usd(devices.all.today.usd)} today, ${usd(devices.all.month.usd)} in 30 days.`)
+  } else if (devices?.status === 'error') {
+    lines.push(`Device sync failed: ${devices.error ?? 'unknown'}.`)
+  } else if (!devices || devices.target === 'off') {
+    lines.push('Device sync is off: only this device is counted. /devices link <GitHub token> adds the others.')
+  }
+  lines.push('Costs are estimates at API list prices; a subscription is billed flat.')
+
+  return lines.join('\n')
+}
+
 // ------------------------------------------------------------ trends
 
 /** Today against the seven days before it, and this week against the last. */

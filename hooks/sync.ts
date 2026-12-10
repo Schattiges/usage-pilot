@@ -39,7 +39,14 @@ make a new one at their next session.
 export type Target = { kind: 'folder'; folder: string } | { kind: 'gist'; token: string } | { kind: 'off' }
 
 /** What a session remembers of the gist between syncs. */
-export type GistState = { id?: string; etag?: string; docs: DeviceDoc[]; unread?: string[] }
+export type GistState = {
+  id?: string
+  etag?: string
+  docs: DeviceDoc[]
+  unread?: string[]
+  /** How often to look again for an older gist, after this session made one: another device may have made its own at the same moment. */
+  recheck?: number
+}
 
 /** The files read from the shared place, and the ids of device files that are there but could not be read. */
 export type Pulled = { docs: DeviceDoc[]; unread: string[] }
@@ -49,8 +56,12 @@ type Net = Pick<EngineInterface, 'http'>
 
 // ------------------------------------------------------------ this device
 
-export function osLabel(platform: string | undefined, isCloud: boolean): string {
+/** A device file that several writers share, a part each: cloud sessions, and Cowork's machines. */
+export const isSharedKind = (kind: string): boolean => kind !== 'device'
+
+export function osLabel(platform: string | undefined, isCloud: boolean, isCowork = false): string {
   if (isCloud) return 'Cloud'
+  if (isCowork) return 'Cowork'
   if (platform === 'windows') return 'Windows'
   if (platform === 'macos') return 'macOS'
   if (platform === 'wsl') return 'WSL'
@@ -70,6 +81,7 @@ export function plainName(name: string): string {
 
 function defaultName(os: string): string {
   if (os === 'Cloud') return 'Cloud sessions'
+  if (os === 'Cowork') return 'Cowork'
   if (os === 'Windows') return 'Windows PC'
   if (os === 'macOS') return 'Mac'
   if (os === 'Linux' || os === 'WSL') return `${os} PC`
@@ -86,6 +98,17 @@ function randomId(): string {
 type Stored = { id?: string; name?: string; nameFor?: string; writer?: string }
 
 /**
+ * The person's home folder on the computer Cowork runs on, where the folders
+ * it was given say so: `C:\Users\ann\Documents` and `/Users/ann/work` both
+ * name one. Lower-cased, with forward slashes; empty where none is named.
+ */
+export function hostHome(paths: string): string {
+  const found = /(?:[A-Za-z]:)?[\\/]+(?:Users|home)[\\/]+[^\\/"',;:\]\s]+/.exec(paths)
+
+  return found ? found[0].replace(/\\+/g, '/').replace(/\/+/g, '/').toLowerCase() : ''
+}
+
+/**
  * Names this device. Its id comes from what the machine calls itself (its
  * machine id on Linux, else its name) and the home folder, so a reinstall keeps
  * it; where the machine says neither, an id is drawn once and kept.
@@ -93,6 +116,14 @@ type Stored = { id?: string; name?: string; nameFor?: string; writer?: string }
  * Cloud sessions run on machines that last one session, so they all share one
  * device, each writing its own part of the file: a part is named after the
  * session, so a session that continues on a new machine keeps its part.
+ *
+ * Cowork runs in a machine of its own inside the computer, which says nothing
+ * of that computer: every Cowork machine would look like the same Linux PC, or
+ * like a new one each time. So Cowork is a device of its own beside the
+ * computer's, told apart per computer by the home folder of the folders it
+ * was given, and shared like the cloud's. Its part is named after this
+ * plugin's store, since the usage it publishes is what that store has kept:
+ * a store that lasts keeps one part, a new store starts a new one.
  */
 export async function identify(
   $: Pick<EngineInterface, 'env' | 'fs' | 'session' | 'store'>,
@@ -100,24 +131,39 @@ export async function identify(
 ): Promise<{ me: DeviceInfo; writer: string }> {
   const stored = ((await $.store.get('device')) ?? {}) as Stored
   const isCloud = (await $.env.get('CLAUDE_CODE_REMOTE')) === 'true'
+  const isCowork =
+    !isCloud &&
+    ((await $.env.get('CLAUDE_CODE_ENTRYPOINT')) === 'local-agent' ||
+      /^(1|true|yes|on)$/i.test((await $.env.get('CLAUDE_CODE_USE_COWORK_PLUGINS')) ?? ''))
   const info = await $.session.info().catch(() => undefined)
-  const os = osLabel(info?.platform, isCloud)
+  const os = osLabel(info?.platform, isCloud, isCowork)
   const host = ((await $.env.get('COMPUTERNAME')) ?? (await $.env.get('HOSTNAME')) ?? '').trim()
   const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) ?? ''
   let id = isCloud ? 'cloud' : stored.id
+  if (isCowork) {
+    const on = hostHome((await $.env.get('CLAUDE_CODE_WORKSPACE_HOST_PATHS')) ?? '')
+    id = on ? `cowork-${hash(on)}` : 'cowork'
+  }
   if (!id) {
     // Two machines may share a name and a user; a Linux machine id is its own.
     const machine = os === 'Linux' || os === 'WSL' ? (await $.fs.read('/etc/machine-id').catch(() => '')).trim() : ''
     id = machine || host ? hash(`${machine || host}|${home}|${os}`) : randomId()
   }
   const session = (await $.env.get('CLAUDE_CODE_REMOTE_SESSION_ID')) ?? (await $.env.get('CLAUDE_CODE_SESSION_ID')) ?? ''
-  const writer = !isCloud ? id : session ? `s-${hash(session)}` : (stored.writer ?? `s-${randomId()}`)
+  const writer = isCowork
+    ? (stored.writer ?? `w-${randomId()}`)
+    : !isCloud
+      ? id
+      : session
+        ? `s-${hash(session)}`
+        : (stored.writer ?? `s-${randomId()}`)
   // A name given with /devices name stands until the setting itself changes.
   const picked = stored.name && stored.nameFor === optionName ? stored.name : optionName.trim()
-  const name = plainName(picked) || plainName(isCloud ? '' : host) || defaultName(os)
+  // A Cowork machine's own name says nothing of the computer it runs on.
+  const name = plainName(picked) || plainName(isCloud || isCowork ? '' : host) || defaultName(os)
   if (stored.id !== id || stored.writer !== writer) await $.store.set('device', { ...stored, id, writer })
 
-  return { me: { id, name, kind: isCloud ? 'cloud' : 'device', os }, writer }
+  return { me: { id, name, kind: isCloud ? 'cloud' : isCowork ? 'cowork' : 'device', os }, writer }
 }
 
 export async function rename($: Pick<EngineInterface, 'store'>, name: string, optionName: string): Promise<void> {
@@ -263,7 +309,7 @@ export function asDoc(text: string): DeviceDoc | undefined {
     v: 1,
     id: doc.id.slice(0, 40),
     name: plainName(typeof doc.name === 'string' ? doc.name : '') || doc.id.slice(0, 40),
-    kind: doc.kind === 'cloud' ? 'cloud' : 'device',
+    kind: doc.kind === 'cloud' || doc.kind === 'cowork' ? doc.kind : 'device',
     os: plainName(typeof doc.os === 'string' ? doc.os : '').slice(0, 12),
     app: typeof doc.app === 'string' ? doc.app.slice(0, 20) : '',
     at: Number(doc.at) || 0,
@@ -358,7 +404,7 @@ async function github($: Net, token: string, method: string, path: string, body?
 type Gist = { id?: string; created_at?: string; files?: Record<string, { content?: string; truncated?: boolean } | null> }
 
 /** The account's sync gist: the oldest one that holds the marker file, made where there is none. */
-async function findGist($: Net, token: string): Promise<string> {
+async function findGist($: Net, token: string, mayMake = true, onMade?: () => void): Promise<string> {
   let oldest: { id: string; created: string } | undefined
   for (let page = 1; page <= 5; page++) {
     const r = await github($, token, 'GET', `/gists?per_page=100&page=${page}`)
@@ -371,6 +417,7 @@ async function findGist($: Net, token: string): Promise<string> {
     if (list.length < 100) break
   }
   if (oldest) return oldest.id
+  if (!mayMake) throw new Error('GitHub lists no sync gist any more')
   const made = await github($, token, 'POST', '/gists', {
     description: 'Usage Pilot device sync',
     public: false,
@@ -379,12 +426,35 @@ async function findGist($: Net, token: string): Promise<string> {
   if (!made.ok) throw new Error(explain(made.status))
   const id = (JSON.parse(made.text) as Gist).id
   if (!id) throw new Error('GitHub made no gist')
+  onMade?.()
 
   return id
 }
 
+/** The gist to use, found or made; a session that made it looks a few more times for an older one. */
+async function gistOf($: Net, token: string, state: GistState, isPull: boolean): Promise<string> {
+  if (!state.id) {
+    state.id = await findGist($, token, true, () => {
+      state.recheck = 4
+    })
+  } else if (isPull && (state.recheck ?? 0) > 0) {
+    state.recheck = (state.recheck ?? 0) - 1
+    // Two devices that start at once each make a gist: all of them settle on the older.
+    const oldest = await findGist($, token, false).catch(() => state.id)
+    if (oldest && oldest !== state.id) {
+      state.id = oldest
+      state.etag = undefined
+      state.docs = []
+      state.unread = []
+      state.recheck = 0
+    }
+  }
+
+  return state.id as string
+}
+
 export async function pullGist($: Net, token: string, state: GistState): Promise<Pulled> {
-  state.id ??= await findGist($, token)
+  await gistOf($, token, state, true)
   const r = await github($, token, 'GET', `/gists/${state.id}`, undefined, state.etag)
   if (r.status === 304) return { docs: state.docs, unread: state.unread ?? [] }
   if (r.status === 404) {
@@ -411,7 +481,7 @@ export async function pullGist($: Net, token: string, state: GistState): Promise
 }
 
 export async function pushGist($: Net, token: string, state: GistState, doc: DeviceDoc): Promise<void> {
-  state.id ??= await findGist($, token)
+  await gistOf($, token, state, false)
   const r = await github($, token, 'PATCH', `/gists/${state.id}`, {
     files: { [fileOf(doc.id)]: { content: JSON.stringify(doc) } },
   })
@@ -451,8 +521,8 @@ export async function syncOnce(
   const { docs: pulled, unread } = await pull($, target, gist)
   const found = pulled.find(d => d.id === me.id)
   // A file other sessions share is not written over while it cannot be read: it holds their usage too.
-  if (!found && me.kind === 'cloud' && unread.includes(me.id)) {
-    throw new Error('the file the cloud sessions share cannot be read (too large or damaged), so it is left as it is')
+  if (!found && isSharedKind(me.kind) && unread.includes(me.id)) {
+    throw new Error(`the file the ${me.kind === 'cowork' ? 'Cowork' : 'cloud'} sessions share cannot be read (too large or damaged), so it is left as it is`)
   }
   // A device that was forgotten and is used again starts its file anew.
   const mine = found?.gone ? undefined : found
@@ -460,7 +530,7 @@ export async function syncOnce(
   const theirs = mine?.parts[writer]
   const isCurrent = mine !== undefined && mine.name === me.name && theirs !== undefined && signature(theirs) === signature(own)
   // A session with nothing to add leaves a shared file alone.
-  const hasNothing = me.kind === 'cloud' && theirs === undefined && own.rows.length === 0
+  const hasNothing = isSharedKind(me.kind) && theirs === undefined && own.rows.length === 0
   if (isCurrent || hasNothing) return pulled
   const doc = nextDoc(mine, me, writer, own, now, app)
   await push($, target, gist, doc)
@@ -569,7 +639,7 @@ export function devicesLine(d: Devices | null): string {
   if (!d || d.target === 'off') {
     return d?.status === 'error'
       ? `Device sync failed: ${d.error ?? 'unknown'}.`
-      : 'Device sync is off. Set a sync folder or a GitHub token in the plugin settings to see every device here.'
+      : 'Device sync is off. To see every device here, open the Devices tab (/devices) and paste a GitHub token there, or set a sync folder or the token in the plugin settings.'
   }
   const each = d.rows.map(r => `${r.name}${r.isThis ? ' (this)' : ''} ${usd(r.today.usd)}`).join(' · ')
   const state = d.status === 'error' ? ` Device sync failed: ${d.error ?? 'unknown'}.` : ''

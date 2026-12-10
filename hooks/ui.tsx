@@ -85,6 +85,9 @@ export type StatsActions = {
   handoff(): void
   measure(): void
   sync(): void
+  /** Sets where the devices meet: a GitHub token or a synced folder, as typed in the Devices tab. */
+  link(value: string): void
+  unlink(): void
   toggleScope(): void
   exportCsv(): void
 }
@@ -271,7 +274,7 @@ export function statsView(ui: UI, d: StatsData, act: StatsActions) {
         {`Costs are estimates: API list prices for the tokens used (a subscription is billed flat). ` +
           (d.hist
             ? d.hist.source === 'ledger'
-              ? `No Claude Code transcripts here (Cowork keeps its own), so history is this mod's own log, updated ${clock(d.hist.scannedAt)}.`
+              ? `No Claude Code transcripts here (Cowork keeps its own), so history is this plugin's own log of the requests it saw, updated ${clock(d.hist.scannedAt)}.`
               : `History from ${d.hist.files} transcript file${d.hist.files === 1 ? '' : 's'}, scanned ${clock(d.hist.scannedAt)}${d.scanning ? ` · ${d.scanning}` : ''}.`
             : d.scanning || 'History not scanned yet.')}
       </Text>
@@ -282,7 +285,7 @@ export function statsView(ui: UI, d: StatsData, act: StatsActions) {
 // ---------------------------------------------------------------- devices tab
 
 function devicesView(ui: UI, d: StatsData, act: StatsActions) {
-  const { Box, Text, Button, Markdown } = ui
+  const { Box, Text, Button, Markdown, Input } = ui
   const dev = d.devices
   if (!dev) return <Text dimColor>{d.scanning || 'Reading this device…'}</Text>
   const isOff = dev.target === 'off'
@@ -335,23 +338,38 @@ function devicesView(ui: UI, d: StatsData, act: StatsActions) {
       <Markdown text={[head, ...lines, ...total].join('\n')} />
       {windows.length > 0 && <Markdown text={['Where the running limit windows went (API prices):', ...windows].join('\n')} />}
       {isOff && (
-        <Markdown
-          text={[
-            'To see every device you use Claude Code on, set **one** of these in the plugin settings (`/config`), the same on each device:',
-            '- **Sync folder**: a folder your cloud drive already keeps in sync (iCloud Drive, OneDrive, Dropbox, Google Drive, Syncthing).',
-            '- **GitHub token**: a token with the Gists permission. Usage Pilot keeps the files in a private gist of your account and finds it again on every device.',
-            '',
-            'Only token counts, costs, model ids and the device name are shared: no prompts, paths or project names.',
-          ].join('\n')}
+        <Box flexDirection="column" rowGap={1}>
+          <Markdown
+            text={[
+              'To see every device you use Claude on (each computer, Cowork, cloud sessions), give all of them **the same** one of these:',
+              '- **GitHub token** (works everywhere, Cowork included): on github.com, Settings → Developer settings → Fine-grained tokens, with the account permission **Gists: Read and write**. Usage Pilot keeps the files in a private gist of your account and finds it again on every device.',
+              dev.isCowork
+                ? '- A sync folder does not work in Cowork: its machine cannot reach your cloud drive.'
+                : '- **Sync folder**: a folder your cloud drive already keeps in sync (iCloud Drive, OneDrive, Dropbox, Google Drive, Syncthing), for example `~/OneDrive/usage-pilot`.',
+              '',
+              'Paste it below and press Enter, or set it in the plugin settings. Only token counts, costs, model ids and the device name are shared: no prompts, paths or project names.',
+            ].join('\n')}
+          />
+        </Box>
+      )}
+      {/* The field stays while a token or folder given here does not work, so another can be tried. */}
+      {(isOff || (dev.isLinkedHere && dev.status === 'error')) && (
+        <Input
+          key="dev-link"
+          label={dev.isCowork ? 'GitHub token' : 'GitHub token or folder'}
+          placeholder={dev.isCowork ? 'github_pat_…' : 'github_pat_… or ~/OneDrive/usage-pilot'}
+          submitLabel="link"
+          onSubmit={value => act.link(value)}
         />
       )}
       {!isOff && (
         <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
           <Button key="dev-sync" label={dev.status === 'syncing' ? 'Syncing…' : 'Sync now'} onPress={() => act.sync()} />
+          {dev.isLinkedHere && <Button key="dev-unlink" label="Unlink this device" onPress={() => act.unlink()} />}
         </Box>
       )}
       <Text dimColor>
-        {'/devices name <name> renames this device · /devices forget <name> removes one that is gone · /devices sync syncs now.'}
+        {'/devices name <name> renames this device · /devices forget <name> removes one that is gone · /devices sync syncs now · /devices link <token or folder> and /devices unlink set where they meet.'}
       </Text>
     </Box>
   )

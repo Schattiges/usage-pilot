@@ -53,9 +53,25 @@ const pane = {
 const COMMAND = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } } as const
 
 /** The machine beneath the plugin: a disk in memory, a clock the test moves, and a quiet session. */
-function world(on: On, files: Map<string, string>, env: Record<string, string> = {}) {
+function world(
+  on: On,
+  files: Map<string, string>,
+  env: Record<string, string> = {},
+  // A store the test can write to as another session would; and whether the app places panes.
+  options: { store?: Map<string, unknown>; isPlaced?: boolean } = {},
+) {
   const clock = mock.clock(on, { now: NOW })
-  mock.store(on)
+  const kept = options.store
+  if (kept) {
+    on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+    on('store.set', (_, e) => {
+      kept.set(e.key, JSON.parse(JSON.stringify(e.value)))
+
+      return { value: undefined }
+    })
+  } else {
+    mock.store(on)
+  }
   mock.env(on, { HOME, HOSTNAME: 'desk', ...env })
   const toasts: string[] = []
   const bytes = (path: string) => new TextEncoder().encode(files.get(path) ?? '')
@@ -102,7 +118,11 @@ function world(on: On, files: Map<string, string>, env: Record<string, string> =
       rateLimits: [{ kind: 'five_hour', percentUsed: 40, resetsAt: new Date(NOW + 2 * HOUR).toISOString() }],
     },
   }))
-  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('ui.open', () =>
+    options.isPlaced === false
+      ? { value: { isPlaced: false as const, reason: 'no surface draws panes' } }
+      : { value: { isPlaced: true as const } },
+  )
   on('ui.toast', (_, e) => {
     toasts.push(e.text)
 
@@ -282,7 +302,7 @@ test('a live request is priced by the lifetime of its cache write, and logged wh
   )
   expect((await ui.find({ type: 'Text', text: /^Last turn/ }))?.text).toBe('Last turn: $0.14 · 1 requests · 1m 04s · out 2.0k')
   expect((await ui.find({ type: 'Text', text: /^Today \$/ }))?.text?.startsWith('Today $0.14 · this week $0.14')).toBe(true)
-  expect((await ui.find({ text: /history is this mod's own log/ })) !== undefined).toBe(true)
+  expect((await ui.find({ text: /history is this plugin's own log/ })) !== undefined).toBe(true)
   // The cache clock runs from that request, at the lifetime it wrote with.
   expect((await ui.find({ text: /Prompt cache .* of 1h left/ })) !== undefined).toBe(true)
   await ui.unmount()
@@ -328,4 +348,156 @@ test('a cloud session publishes as soon as a turn is over, and once more when it
   files.set(TRANSCRIPT, files.get(TRANSCRIPT) + reply('c', NOW, 50_000) + '\n')
   await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: { id: 's1' } })
   expect(requests()).toBe(3)
+})
+
+/** GitHub's gist API beneath the plugin: one account, reached with the token `github_pat_good_token_0123456789`. */
+function hub(on: On) {
+  const gists: { id: string; created_at: string; files: Record<string, { content: string }> }[] = []
+  const answer = (status: number, body: unknown) => ({
+    value: { status, ok: status >= 200 && status < 300, headers: {}, text: JSON.stringify(body) },
+  })
+  on('http.fetch', (_, e) => {
+    const path = e.url.replace('https://api.github.com', '')
+    const method = e.init?.method ?? 'GET'
+    const headers = (e.init?.headers ?? {}) as Record<string, string>
+    const body = typeof e.init?.body === 'string' ? e.init.body : '{}'
+    if (headers.authorization !== 'Bearer github_pat_good_token_0123456789') return answer(401, {})
+    if (method === 'GET' && path.startsWith('/gists?')) return answer(200, gists)
+    if (method === 'POST' && path === '/gists') {
+      const made = { id: `g${gists.length + 1}`, created_at: `2026-11-${10 + gists.length}`, files: (JSON.parse(body) as { files: Record<string, { content: string }> }).files }
+      gists.push(made)
+
+      return answer(201, made)
+    }
+    const gist = gists.find(g => path === `/gists/${g.id}`)
+    if (!gist) return answer(404, {})
+    if (method === 'PATCH') Object.assign(gist.files, (JSON.parse(body) as { files: Record<string, { content: string }> }).files)
+
+    return answer(200, gist)
+  })
+
+  return gists
+}
+
+const COWORK = { CLAUDE_CODE_ENTRYPOINT: 'local-agent', HOSTNAME: 'claude', CLAUDE_CODE_WORKSPACE_HOST_PATHS: 'C:\\Users\\Ann\\Documents' }
+
+test('in Cowork the devices are linked from the Devices tab, with no settings screen and no folder', async ($, on) => {
+  // As Cowork is: no transcripts, a machine of its own, panes drawn.
+  const files = new Map<string, string>()
+  const { clock, toasts } = world(on, files, COWORK)
+  const gists = hub(on)
+  const tools: string[] = []
+  on('tool.register', (_, e) => {
+    tools.push(e.name)
+
+    return { value: { tool: `mcp__usage-pilot__${e.name}` } }
+  })
+  // The laptop is in the account's gist already.
+  gists.push({
+    id: 'g1',
+    created_at: '2026-11-01',
+    files: { 'usage-pilot-sync.md': { content: 'note' }, 'usage-pilot-laptop.json': { content: JSON.stringify(LAPTOP) } },
+  })
+
+  await $.session.start({ cwd: '/sessions/abc', surface: 'desktop', isInteractive: true })
+  await clock.advance(3_500)
+  // Claude can read the numbers itself there.
+  expect(tools).toEqual(['usage_report'])
+
+  const ui = await $.ui.mount({ ...pane, surface: 'desktop' })
+  await ui.press({ key: 'tab-devices' })
+  expect((await ui.find({ text: /A sync folder does not work in Cowork/ })) !== undefined).toBe(true)
+  expect((await ui.find({ key: 'dev-link' }))?.type).toBe('Input')
+  expect((await ui.find({ type: 'Markdown', text: /\*\*Cowork\*\* \(this device\) · Cowork/ })) !== undefined).toBe(true)
+
+  // Something that is no token is refused; a token GitHub refuses is kept and told.
+  await ui.input({ key: 'dev-link', text: 'hello there' })
+  await clock.advance(10)
+  expect(toasts.at(-1)?.startsWith('That is neither a GitHub token nor a full folder path')).toBe(true)
+  await ui.input({ key: 'dev-link', text: 'github_pat_wrong_token_0123456789' })
+  await clock.advance(10)
+  expect(toasts.at(-1)?.startsWith('Saved, but the first sync failed: GitHub did not accept the token (401)')).toBe(true)
+
+  // The right one links at once and finds the laptop.
+  await ui.input({ key: 'dev-link', text: ' github_pat_good_token_0123456789 ' })
+  await clock.advance(10)
+  expect(toasts.at(-1)).toBe('Linked through a private GitHub gist. Found 1 other device.')
+  expect((await ui.find({ text: /Synced 12:00 through a private GitHub gist/ })) !== undefined).toBe(true)
+  expect((await ui.find({ type: 'Markdown', text: /Laptop · macOS \| \$2\.00/ })) !== undefined).toBe(true)
+  expect((await ui.find({ key: 'dev-unlink' }))?.type).toBe('Button')
+  await ui.unmount()
+
+  // Nothing was written to a folder: Cowork's machine holds none of the computer's.
+  expect([...files.keys()]).toEqual([])
+  const answer = await $.command.run({ ...COMMAND, command: 'devices', args: 'unlink' })
+  expect(('text' in answer ? (answer.text ?? '') : '').startsWith('Unlinked')).toBe(true)
+  const linked = await $.command.run({ ...COMMAND, command: 'devices', args: 'link github_pat_good_token_0123456789' })
+  expect('text' in linked ? linked.text : '').toBe('Linked through a private GitHub gist. Found 1 other device.')
+})
+
+test('a sync folder set for the computer is not made inside Cowork: the token beside it is used', { options: { syncFolder: '~/OneDrive/usage-pilot' } }, async ($, on) => {
+  const files = new Map<string, string>()
+  const { clock } = world(on, files, COWORK)
+  hub(on)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__usage-pilot__${e.name}` } }))
+
+  await $.session.start({ cwd: '/sessions/abc', surface: 'desktop', isInteractive: true })
+  await clock.advance(3_500)
+  const off = await $.command.run({ ...COMMAND, command: 'devices', args: '' })
+  expect(('text' in off ? (off.text ?? '') : '').includes('where Cowork cannot reach it')).toBe(true)
+  expect([...files.keys()]).toEqual([])
+})
+
+test('where no pane is drawn, /tokens answers with the numbers, and Claude can read them in Cowork', async ($, on) => {
+  const files = new Map([[TRANSCRIPT, [reply('a', NOW - HOUR, 200_000), ''].join('\n')]])
+  const { clock } = world(on, files, COWORK, { isPlaced: false })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__usage-pilot__${e.name}` } }))
+
+  await $.session.start({ cwd: '/sessions/abc', surface: 'desktop', isInteractive: true })
+  await clock.advance(3_500)
+  const answer = await $.command.run({ ...COMMAND, command: 'tokens', args: '' })
+  const text = 'text' in answer ? (answer.text ?? '') : ''
+  expect(text.includes('Limits: 5-hour limit 40%, resets in 1h 59m.')).toBe(true)
+  expect(text.includes('Usage: today $4.00 · this week $4.00 · this month $4.00 · all time $4.00.')).toBe(true)
+  expect(text.includes('Device sync is off')).toBe(true)
+
+  const told = await $.tool.run({ tool: 'mcp__usage-pilot__usage_report' } as never)
+  expect(String((told as { result?: unknown }).result).includes('Usage: today $4.00')).toBe(true)
+})
+
+test('tasks that run side by side each add to the log, and none writes over another', async ($, on) => {
+  const store = new Map<string, unknown>()
+  const { clock } = world(on, new Map(), COWORK, { store })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__usage-pilot__${e.name}` } }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: 'ok',
+      toolUses: [],
+      stopReason: 'end_turn' as const,
+      usage: { model: 'claude-opus-5-5', input_tokens: 0, output_tokens: 50_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    }
+  })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+
+  await $.session.start({ cwd: '/sessions/abc', surface: 'desktop', isInteractive: true })
+  await clock.advance(3_500)
+  // Another task saved $2 to the same log after this one read it.
+  store.set('ledger-v1', { models: ['claude-opus-5-5'], rows: [[H, 0, 3, 0, 100_000, 0, 0, 0, 2_000_000]] })
+
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  const step = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 })
+  for await (const _ of step) void _
+  await step.result
+  await $.turn.complete({ answer: 'ok', durationMs: 5_000, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(6_000)
+
+  // 50k out at $20 per MTok is $1.00, beside the other task's $2.00: both are in the log, and shown.
+  const log = store.get('ledger-v1') as { rows: number[][] }
+  expect(log.rows.map(r => [r[2], r[8]])).toEqual([[4, 3_000_000]])
+  const ui = await $.ui.mount({ ...pane, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^Today \$/ }))?.text?.startsWith('Today $3.00')).toBe(true)
+  await ui.unmount()
 })

@@ -25,6 +25,7 @@ import {
   KEEPALIVE_PROMPT,
   parseAnalysis,
   PREFLIGHT_SYSTEM,
+  usageReport,
   preflightPrompt,
   ttlOf,
 } from './brain'
@@ -38,6 +39,7 @@ import {
   fitCache,
   foldAll,
   latestTtl,
+  merger,
   parseTranscript,
   readTranscript,
   SCAN_KEY,
@@ -51,6 +53,7 @@ import {
   devicesOf,
   exportCsv,
   identify,
+  isSharedKind,
   plainName,
   push,
   rename,
@@ -99,8 +102,12 @@ const PERSON = new Set(['composer', 'sdk', 'bridge'])
 const HOUR = 3_600_000
 const MINUTE = 60_000
 const LEDGER_KEY = 'ledger-v1'
+/** Where a token or folder given in the Devices tab or with /devices link is kept on this device. */
+const LINK_KEY = 'sync-link'
+/** The tool Claude reads the usage with where a person asks in words, as in Cowork. */
+const REPORT_TOOL = 'mcp__usage-pilot__usage_report'
 /** The version a device file names where the manifest cannot be read. */
-const VERSION = '1.0.0'
+const VERSION = '1.1.0'
 /** How much of a resumed chat's transcript is read for its last reply: the end of it. */
 const TAIL = 256 * 1024
 const CONTINUE = 'Continue this work from the handoff a previous chat wrote:\n\n'
@@ -115,7 +122,7 @@ const COMMANDS = [
   {
     name: 'devices',
     description: 'Usage Pilot: what each of your devices used, and syncing them',
-    argumentHint: '[sync | name <name> | forget <name>]',
+    argumentHint: '[sync | link <token or folder> | unlink | name <name> | forget <name>]',
     immediate: true,
   },
   {
@@ -172,9 +179,11 @@ type Actions = {
   closeHandoff(): Promise<void>
   loadHandoff(): Promise<string>
   setPrefs(change: (p: Prefs) => Prefs): Promise<Prefs>
-  openStats(tab?: string): Promise<void>
+  openStats(tab?: string): Promise<boolean>
   sync(): Promise<void>
   devices(args: string): Promise<string>
+  link(value: string): Promise<string>
+  report(): Promise<string>
   exportCsv(): Promise<string>
 }
 
@@ -289,7 +298,9 @@ export const register: Register = (on, options) => {
     const surface = await $.session.surface()
     // This mod's own log of every request it saw: the history where no transcripts exist (Cowork).
     const storedLedger = (await $.store.get(LEDGER_KEY)) as { models?: string[]; rows?: number[][] } | undefined
-    const ledger = { models: storedLedger?.models ?? [], rows: storedLedger?.rows ?? [] }
+    let ledger: Rows = { models: storedLedger?.models ?? [], rows: storedLedger?.rows ?? [] }
+    /** What this session added to the log since it last saved it. */
+    let unsaved: Rows = { models: [], rows: [] }
     const attachments = new Map<number, readonly PromptSubmitAttachment[]>()
 
     const later = (fn: () => Promise<unknown>) => {
@@ -307,24 +318,53 @@ export const register: Register = (on, options) => {
       return configured ? cleanPath(configured, home) : `${home}/.claude`
     }
 
-    // Where the devices meet: a synced folder where one is set, else a gist of the token's account.
-    const folder = cleanPath(opt.syncFolder, home)
-    // A relative folder would land in whatever project the session is in.
-    const isFolderPlaced = /^(\/|[A-Za-z]:\/)/.test(folder)
-    const target: Target = opt.syncFolder
-      ? isFolderPlaced
-        ? { kind: 'folder', folder }
-        : { kind: 'off' }
-      : opt.syncToken
-        ? { kind: 'gist', token: opt.syncToken }
-        : { kind: 'off' }
-    const where = target.kind === 'folder' ? `the folder ${target.folder}` : 'a private GitHub gist'
-    if (opt.syncFolder && !isFolderPlaced) {
-      syncError = `the sync folder "${opt.syncFolder}" must be a full path, or start with ~`
-    }
     const identity = await identify($, opt.deviceName)
     const me: DeviceInfo = identity.me
     const writer = identity.writer
+    const isCowork = me.kind === 'cowork'
+
+    // Where the devices meet: a synced folder where one is set, else a gist of the token's account.
+    // The plugin's settings come first; a token or folder given in the Devices tab or with
+    // /devices link is kept in this plugin's store, for where there is no settings screen (Cowork).
+    let target: Target = { kind: 'off' }
+    let where = ''
+    let isLinkedHere = false
+    const placeTarget = async (): Promise<void> => {
+      const link = ((await $.store.get(LINK_KEY)) ?? {}) as { token?: string; folder?: string }
+      const named = opt.syncFolder || (opt.syncToken ? '' : String(link.folder ?? ''))
+      const token = opt.syncToken || String(link.token ?? '')
+      const folder = cleanPath(named, home)
+      // A relative folder would land in whatever project the session is in.
+      const isFolderPlaced = /^(\/|[A-Za-z]:\/)/.test(folder)
+      // Cowork's machine holds none of the computer's folders but the ones it was given:
+      // a folder that is not there is not made, since nothing would carry it to the other devices.
+      const isReachable = !named || !isFolderPlaced || !isCowork || (await $.fs.exists(folder).catch(() => false))
+      syncError = ''
+      if (named && isFolderPlaced && isReachable) target = { kind: 'folder', folder }
+      else if (token) target = { kind: 'gist', token }
+      else {
+        target = { kind: 'off' }
+        if (named && !isFolderPlaced) syncError = `the sync folder "${named}" must be a full path, or start with ~`
+        else if (named) {
+          syncError = `the sync folder "${named}" is on your computer, where Cowork cannot reach it: paste a GitHub token in the Devices tab instead (it can stay beside the folder)`
+        }
+      }
+      where = target.kind === 'folder' ? `the folder ${target.folder}` : 'a private GitHub gist'
+      isLinkedHere = !opt.syncFolder && !opt.syncToken && target.kind !== 'off'
+    }
+    await placeTarget()
+    // Cowork is asked in words, not in slash commands: there Claude can read the numbers itself.
+    if (isCowork) {
+      await $.tool
+        .register({
+          name: 'usage_report',
+          description:
+            "Usage Pilot: the person's Claude usage as text: rate limits and when they reset, the prompt cache, this chat's cost, today, the week and the month at API list prices, and what each of their devices used. Call it when they ask how much they have used or have left.",
+          inputSchema: { type: 'object', properties: {} },
+          isReadOnly: true,
+        })
+        .catch(() => undefined)
+    }
     const version = await $.fs
       .read(`${$.plugin.root}/.claude-plugin/plugin.json`)
       .then(text => String((JSON.parse(text) as { version?: string }).version ?? VERSION))
@@ -384,6 +424,8 @@ export const register: Register = (on, options) => {
         status: status ?? (syncError ? 'error' : target.kind === 'off' ? 'off' : isSyncing ? 'syncing' : 'ok'),
         ...(syncError ? { error: syncError } : {}),
         syncedAt,
+        isLinkedHere,
+        isCowork,
       }))
       const spent = all ?? (await read($, historyAtom))
       if (spent) checkBudgets(spent.today.usd, spent.month.usd, t, isEverywhere)
@@ -434,18 +476,79 @@ export const register: Register = (on, options) => {
 
         return `Forgot "${doc.name}". A device that is still in use comes back at its next sync.`
       }
+      if (verb === 'link') return link(name)
+      if (verb === 'unlink') {
+        await $.store.set(LINK_KEY, {})
+        const was = target.kind
+        await placeTarget()
+        gist.id = undefined
+        gist.etag = undefined
+        gist.docs = []
+        if (target.kind === 'off') docs = []
+        await showDevices()
+
+        return target.kind !== 'off'
+          ? `Still synced through ${where}: that is set in the plugin settings.`
+          : was === 'off'
+            ? 'This device was not linked.'
+            : 'Unlinked: this device no longer publishes or reads. What it published stays until another device runs /devices forget.'
+      }
       if (verb === 'sync') {
         if (target.kind === 'off') return devicesLine(await read($, devicesAtom))
         await sync()
       } else if (verb) {
-        return 'Usage: /devices, /devices sync, /devices name <name>, /devices forget <name>.'
+        return 'Usage: /devices, /devices sync, /devices link <GitHub token or folder>, /devices unlink, /devices name <name>, /devices forget <name>.'
       }
       later(async () => {
-        await $.ui.open({ id: STATS, title: 'Token stats' })
         await update($, tabAtom, () => 'devices')
+        await $.ui.open({ id: STATS, title: 'Token stats' })
       })
 
       return devicesLine(await read($, devicesAtom))
+    }
+
+    /** Sets where this device meets the others, from the Devices tab's field or /devices link, and syncs at once. */
+    const link = async (value: string): Promise<string> => {
+      const given = value.trim().replace(/^["']|["']$/g, '')
+      if (!given) {
+        return 'Give a GitHub token with the Gists permission (the same one on every device), or a folder your cloud drive keeps in sync: /devices link <token or folder>.'
+      }
+      if (opt.syncFolder || opt.syncToken) {
+        return `Device sync is set in the plugin settings (${opt.syncFolder ? 'a folder' : 'a token'}): change it there.`
+      }
+      const isFolder = /^(~|\/|[A-Za-z]:[\\/])/.test(given)
+      if (!isFolder && !/^[A-Za-z0-9_]{20,255}$/.test(given)) {
+        return 'That is neither a GitHub token nor a full folder path. A token starts with github_pat_ or ghp_; a folder with /, ~ or a drive letter.'
+      }
+      await $.store.set(LINK_KEY, isFolder ? { folder: given } : { token: given })
+      await placeTarget()
+      gist.id = undefined
+      gist.etag = undefined
+      gist.docs = []
+      if (target.kind === 'off') {
+        await showDevices()
+
+        return `Not linked: ${syncError}.`
+      }
+      if (!hasScanned) await runScan()
+      await sync()
+      if (syncError) return `Saved, but the first sync failed: ${syncError}.`
+      const others = docs.filter(d => d.id !== me.id && !d.gone).length
+
+      return (
+        `Linked through ${where}. ` +
+        (others > 0
+          ? `Found ${others} other device${others === 1 ? '' : 's'}.`
+          : `No other device there yet: ${isFolder ? 'set the same folder' : 'paste the same token'} on each of them.`)
+      )
+    }
+
+    /** The usage in words: what a command answers where no pane is drawn, and what Claude reads in Cowork. */
+    const report = async (): Promise<string> => {
+      const t = await $.clock.now()
+      if (!hasScanned) await runScan().catch(() => undefined)
+
+      return usageReport(await read($, liveAtom), await read($, historyAtom), await read($, devicesAtom), t)
     }
 
     const exportUsage = async (): Promise<string> => {
@@ -520,6 +623,11 @@ export const register: Register = (on, options) => {
         const l = await read($, liveAtom)
         // Where Claude Code keeps no transcripts (Cowork), this mod's own log is the history.
         const isLedger = Object.keys(cache.files).length === 0
+        // Another session may have added to the log since this one read it.
+        if (isLedger && !isLedgerDirty) {
+          const there = (await $.store.get(LEDGER_KEY)) as { models?: string[]; rows?: number[][] } | undefined
+          if (there?.models && there.rows) ledger = { models: there.models, rows: there.rows }
+        }
         const own: FileAgg = {
           size: 0,
           mtimeMs: 0,
@@ -540,7 +648,7 @@ export const register: Register = (on, options) => {
         await showDevices()
         // Publish what changed after a few minutes; look for the other devices' news every quarter hour.
         // A cloud session's machine may be gone by then: it publishes as soon as it has something new.
-        const wait = changed === 0 ? 15 * MINUTE : me.kind === 'cloud' ? 0 : 5 * MINUTE
+        const wait = changed === 0 ? 15 * MINUTE : isSharedKind(me.kind) ? 0 : 5 * MINUTE
         if (target.kind !== 'off' && t - lastSyncAt >= wait) later(sync)
       } finally {
         isScanning = false
@@ -620,9 +728,28 @@ export const register: Register = (on, options) => {
     const saveLedger = async (): Promise<void> => {
       if (!isLedgerDirty) return
       isLedgerDirty = false
+      const mine = unsaved
+      unsaved = { models: [], rows: [] }
       const cutoff = Math.floor(((await $.clock.now()) - 400 * 24 * HOUR) / HOUR)
-      ledger.rows = ledger.rows.filter(r => (r[0] ?? 0) >= cutoff)
-      await $.store.set(LEDGER_KEY, ledger)
+      try {
+        // Other sessions write the same log (Cowork runs several at once): add to what is there now.
+        const there = (await $.store.get(LEDGER_KEY)) as { models?: string[]; rows?: number[][] } | undefined
+        const all = merger({ models: [...(there?.models ?? [])], rows: (there?.rows ?? []).map(r => [...r]) })
+        all.add(mine)
+        all.rows.rows = all.rows.rows.filter(r => (r[0] ?? 0) >= cutoff)
+        await $.store.set(LEDGER_KEY, all.rows)
+        // What came in while saving is added again at the next save: show it meanwhile.
+        const shown = merger({ models: [...all.rows.models], rows: all.rows.rows.map(r => [...r]) })
+        shown.add(unsaved)
+        ledger = shown.rows
+      } catch (err) {
+        // Not saved: keep it for the next try.
+        const back = merger(mine)
+        back.add(unsaved)
+        unsaved = back.rows
+        isLedgerDirty = true
+        throw err
+      }
     }
 
     const tick = async (): Promise<void> => {
@@ -651,7 +778,7 @@ export const register: Register = (on, options) => {
     const scheduleScan = () => {
       if (isScanScheduled) return
       isScanScheduled = true
-      $.clock.after(me.kind === 'cloud' ? 5_000 : 20_000, () => {
+      $.clock.after(isSharedKind(me.kind) ? 5_000 : 20_000, () => {
         isScanScheduled = false
         runScan().catch(() => undefined)
       })
@@ -813,31 +940,34 @@ export const register: Register = (on, options) => {
       scheduleScan,
       finish: async () => {
         await saveLedger()
-        if (me.kind !== 'cloud' || target.kind === 'off') return
+        if (!isSharedKind(me.kind) || target.kind === 'off') return
         await runScan()
         await sync()
       },
       ledgerAdd: (usage, t) => {
-        const model = usage.model || 'unknown'
-        let mi = ledger.models.indexOf(model)
-        if (mi < 0) mi = ledger.models.push(model) - 1
-        const hour = Math.floor(t / HOUR)
-        let row = ledger.rows.find(r => r[0] === hour && r[1] === mi)
-        if (!row) {
-          row = [hour, mi, 0, 0, 0, 0, 0, 0, 0]
-          ledger.rows.push(row)
-        }
         // The lifetime of each cache write as the API named it, else the one this chat uses.
         const is1h = opt.cacheTtl === '1h' || (opt.cacheTtl === 'auto' && lastTtlMs >= HOUR)
         const named = withWrites(usage) as UsageRow & { write1h?: number }
         const write1h = named.write1h ?? (is1h ? usage.cache_creation_input_tokens : 0)
-        row[2] = (row[2] ?? 0) + 1
-        row[3] = (row[3] ?? 0) + usage.input_tokens
-        row[4] = (row[4] ?? 0) + usage.output_tokens
-        row[5] = (row[5] ?? 0) + usage.cache_read_input_tokens
-        row[6] = (row[6] ?? 0) + usage.cache_creation_input_tokens - write1h
-        row[7] = (row[7] ?? 0) + write1h
-        row[8] = (row[8] ?? 0) + Math.round(costOf(named, model, is1h ? '1h' : '5m') * 1e6)
+        const model = usage.model || 'unknown'
+        const one: Rows = {
+          models: [model],
+          rows: [
+            [
+              Math.floor(t / HOUR),
+              0,
+              1,
+              usage.input_tokens,
+              usage.output_tokens,
+              usage.cache_read_input_tokens,
+              usage.cache_creation_input_tokens - write1h,
+              write1h,
+              Math.round(costOf(named, model, is1h ? '1h' : '5m') * 1e6),
+            ],
+          ],
+        }
+        merger(ledger).add(one)
+        merger(unsaved).add(one)
         isLedgerDirty = true
       },
       saveLedger,
@@ -928,12 +1058,16 @@ export const register: Register = (on, options) => {
       },
       setPrefs,
       openStats: async tab => {
-        await $.ui.open({ id: STATS, title: 'Token stats' })
         if (tab) await update($, tabAtom, () => tab)
+        const opened = await $.ui.open({ id: STATS, title: 'Token stats' })
         if ((await $.clock.now()) - lastScanAt > 60_000) later(runScan)
+
+        return opened.isPlaced
       },
       sync,
       devices,
+      link,
+      report,
       exportCsv: exportUsage,
     }
 
@@ -1229,8 +1363,15 @@ export const register: Register = (on, options) => {
     if (e.args.trim().toLowerCase() === 'export') {
       return { text: act ? await act.exportCsv() : 'Usage Pilot is still starting.' }
     }
-    act?.later(() => act?.openStats() ?? Promise.resolve())
-    return { text: 'Opened Token stats.' }
+    if (!act) return { text: 'Usage Pilot is still starting.' }
+    // Where no pane is drawn (not every app draws them), the numbers are the answer.
+    const isOpen = await act.openStats().catch(() => false)
+
+    return { text: isOpen ? 'Opened Token stats.' : await act.report() }
+  })
+
+  on('tool.run', { tool: REPORT_TOOL }, async () => {
+    return { result: act ? await act.report() : 'Usage Pilot is still starting.' }
   })
 
   on('command.run', { command: 'devices' }, async ($, e) => {
@@ -1328,6 +1469,16 @@ export const register: Register = (on, options) => {
           })),
         handoff: () => act?.later(() => act?.startHandoff() ?? Promise.resolve()),
         sync: () => act?.later(() => act?.sync() ?? Promise.resolve()),
+        link: value =>
+          act?.later(async () => {
+            const done = await act?.link(value)
+            if (done) $.ui.toast(done)
+          }),
+        unlink: () =>
+          act?.later(async () => {
+            const done = await act?.devices('unlink')
+            if (done) $.ui.toast(done)
+          }),
         toggleScope: () => void act?.setPrefs(p => ({ ...p, scope: p.scope === 'all' ? 'device' : 'all' })),
         exportCsv: () =>
           act?.later(async () => {

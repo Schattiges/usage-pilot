@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0
+
+### Added
+- **Cowork.** Cowork runs in a machine of its own inside your computer, which looks the same on every computer. It is now a device of its own, "Cowork", one per computer, beside the computer itself; tasks that run side by side share its file, a part each.
+- **Link devices without a settings screen.** Paste the GitHub token (or a folder) into the field on the Devices tab, or run `/devices link <token or folder>`; `/devices unlink` takes it back. It syncs at once and says how many other devices it found.
+- **Ask in words.** In Cowork, Claude can read the numbers itself when you ask how much you used or have left.
+- `/tokens` answers with the numbers where the app draws no pane.
+
+### Fixed
+- In Cowork, every computer counted as the same "Linux PC", or as a new device each session.
+- A sync folder set for the computer was made anew, empty, inside Cowork's machine, where nothing syncs it. Cowork now uses the token, and says so where there is none.
+- Sessions that ran side by side wrote over each other's entries in the plugin's own log (the history where there are no transcripts).
+- Two devices that started their first sync at the same moment each made a gist and did not find each other until a new session. They now settle on the older one.
+
 ## 1.0.0
 
 ### Added
