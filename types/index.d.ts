@@ -185,8 +185,11 @@ export type PreflightEstimate = {
 export type Preflight = {
   id: number
   text: string
-  status: 'thinking' | 'ready' | 'error'
+  /** `confirm`: waiting for the person's yes before the helper model is called. */
+  status: 'confirm' | 'thinking' | 'ready' | 'error'
   error?: string
+  /** What the check itself will cost, about, shown with the question. */
+  askUsd?: number
   complexity?: string
   effort?: string
   effortReason?: string
@@ -200,7 +203,11 @@ export type Preflight = {
 }
 
 export type Handoff = {
-  status: 'writing' | 'ready' | 'error'
+  /** `confirm`: waiting for the person's yes before the handoff is written. */
+  status: 'confirm' | 'writing' | 'ready' | 'error'
+  /** What writing it will cost, about, shown with the question. */
+  askUsd?: number
+  focus?: string
   text?: string
   error?: string
   path?: string

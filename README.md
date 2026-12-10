@@ -21,7 +21,7 @@ claude plugin install usage-pilot --marketplace Schattiges/usage-pilot
 **Cowork**: add it the way you add any plugin there: from the marketplace `Schattiges/usage-pilot` where the app offers **Add marketplace**, or as a plugin file, which is this folder zipped with `.claude-plugin/` at its top and named `usage-pilot.plugin`:
 
 ```bash
-zip -r ../usage-pilot.plugin . -x '.git/*'
+zip -r ../usage-pilot.plugin . -x '.git/*' '.claude/*'
 ```
 
 See [Cowork](#cowork) for what differs there.
@@ -51,15 +51,19 @@ History comes from Claude Code's transcripts (`~/.claude/projects`), so it cover
 - an **estimated cost** range at the effort you pick, with the cache state,
 - an **improved prompt**, questions worth settling first, and one way to make it cheaper.
 
+Because the check itself calls a model, the pane first says about what it costs and waits for **Check it** (turn the question off with the setting *Ask before a preflight check or a handoff is sent*).
+
 Then **Send improved**, **Send mine**, **Edit improved**, **Edit mine** or **Cancel**, optionally with an effort for that one turn.
 
 **Preflight modes** (setting or the stats pane's button): `prefix` checks prompts that start with `??`; `always` checks every prompt (start one with `!!` to skip); **`auto`** opens no pane: the cheap model picks the effort for each prompt, it applies to that turn, and a toast says which; `off` leaves only the button and `/preflight`.
 
-**Handoff** (`/handoff [focus]` or the Handoff button). A fork of this chat writes a dense brief: goal, state, decisions, files, commands, next steps, gotchas. The fork reads the cached context, so it is cheap. **Continue in a fresh chat** clears the context and puts the brief in the prompt; **Copy** and **Put in prompt** do what they say. Briefs are saved under `~/.claude/handoffs/`; `/handoff-load` brings back the folder's latest in a new chat. Past 60% context (configurable) it suggests a handoff.
+**Handoff** (`/handoff [focus]` or the Handoff button). It first says about what writing it costs and waits for **Write it**. Then a fork of this chat writes a dense brief: goal, state, decisions, files, commands, next steps, gotchas. The fork reads the cached context, so it is cheap. **Continue in a fresh chat** clears the context and puts the brief in the prompt; **Copy** and **Put in prompt** do what they say. Briefs are saved under `~/.claude/handoffs/`; `/handoff-load` brings back the folder's latest in a new chat, and a new chat in that folder is told once that one is waiting. Past 60% context (configurable) it suggests a handoff.
 
 **Keep-warm** (`/keepwarm on`). While you are idle it sends a tiny cache-read ping shortly before the prompt cache expires, so your next message does not re-write the whole context. It stops after a set time idle. The stats pane compares one ping with a cold restart.
 
 **Cache lifetime** is learned from this chat's own requests as soon as one writes the cache; before that from your latest main-chat transcript (subagents, which always write 5-minute caches, are left out). A resumed chat starts the timer at its last reply, so a cache that is still hot shows hot.
+
+**Stale readings.** Claude Code learns your limits and context size from its last request. After a limit window resets, the bar shows 0% for it until the next request brings the new figure, not the old one; after a compaction it shows the context that is left at once.
 
 **Warnings**: the cache about to cool while you are idle (with what a cold restart would cost), a turn over $1, limits past 75% and 90%, a limit that reset, a cold cache that re-wrote a big context, the daily or monthly budget reached.
 
@@ -67,7 +71,7 @@ Then **Send improved**, **Send mine**, **Edit improved**, **Edit mine** or **Can
 
 ## Devices
 
-Your limits are shared by every device you use Claude on, but each device only knows its own usage. Turn on device sync and each one shows them all: the **Devices** tab, the usage bar, budgets that count every device, and an **all devices** view of the Days, Weeks, Months, Patterns and Models tabs (one button switches back to this device alone).
+Your limits are shared by every device you use Claude on, but each device only knows its own usage: until they are linked, each shows different totals, its own. Turn on device sync and each one shows them all: the **Devices** tab, the usage bar, budgets that count every device, and an **all devices** view of the Days, Weeks, Months, Patterns and Models tabs (one button switches back to this device alone).
 
 Each device writes one small file of its own and reads the others'. Nothing else is needed: no server, no account. Pick **one** way and give it to every device. Three places take it, whichever the app you are in has:
 
@@ -127,7 +131,7 @@ You can also just ask: "how much have I used today?" Claude reads the numbers fr
 
 ## Settings
 
-In `/config` or the plugin's options: cache lifetime (`auto`, `5m`, `1h`), keep-warm and how long it runs, the cooling warning, preflight mode (`prefix`, `always`, `auto`, `off`), the helper model, the expensive-turn warning, a daily and a monthly budget, the handoff threshold, whether the usage bar shows, and device sync (the shared folder or the GitHub token, and this device's name). The Keep-warm and Preflight buttons in the stats pane apply at once.
+In `/config` or the plugin's options: whether a preflight check or a handoff asks before it calls a model, cache lifetime (`auto`, `5m`, `1h`), keep-warm and how long it runs, the cooling warning, preflight mode (`prefix`, `always`, `auto`, `off`), the helper model, the expensive-turn warning, a daily and a monthly budget, the handoff threshold, whether the usage bar shows, and device sync (the shared folder or the GitHub token, and this device's name). The Keep-warm and Preflight buttons in the stats pane apply at once.
 
 ## Privacy
 

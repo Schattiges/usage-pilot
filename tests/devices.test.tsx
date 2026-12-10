@@ -50,6 +50,12 @@ const pane = {
   },
 } as const
 
+const BAND = {
+  plugin: 'usage-pilot',
+  component: 'AbovePrompt',
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns: 140, scroll: { offset: 0, bodyRows: 3 }, view: {} },
+} as const
+
 const COMMAND = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } } as const
 
 /** The machine beneath the plugin: a disk in memory, a clock the test moves, and a quiet session. */
@@ -58,7 +64,7 @@ function world(
   files: Map<string, string>,
   env: Record<string, string> = {},
   // A store the test can write to as another session would; and whether the app places panes.
-  options: { store?: Map<string, unknown>; isPlaced?: boolean } = {},
+  options: { store?: Map<string, unknown>; isPlaced?: boolean; usage?: () => { tokens: number; weekly: number; resetsAt: number } } = {},
 ) {
   const clock = mock.clock(on, { now: NOW })
   const kept = options.store
@@ -111,13 +117,19 @@ function world(
   on('session.surface', () => ({ value: 'desktop' as const }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.info', () => ({ value: { transcriptPath: '', platform: 'linux' as const } }))
-  on('session.usage', () => ({
-    value: {
-      startedAt: NOW,
-      context: { window: 1_000_000 },
-      rateLimits: [{ kind: 'five_hour', percentUsed: 40, resetsAt: new Date(NOW + 2 * HOUR).toISOString() }],
-    },
-  }))
+  on('session.usage', () => {
+    const u = options.usage?.()
+
+    return {
+      value: {
+        startedAt: NOW,
+        context: u ? { window: 1_000_000, tokens: u.tokens, percent: Math.round(u.tokens / 10_000) } : { window: 1_000_000 },
+        rateLimits: u
+          ? [{ kind: 'seven_day', percentUsed: u.weekly, resetsAt: new Date(u.resetsAt).toISOString() }]
+          : [{ kind: 'five_hour', percentUsed: 40, resetsAt: new Date(NOW + 2 * HOUR).toISOString() }],
+      },
+    }
+  })
   on('ui.open', () =>
     options.isPlaced === false
       ? { value: { isPlaced: false as const, reason: 'no surface draws panes' } }
@@ -500,4 +512,105 @@ test('tasks that run side by side each add to the log, and none writes over anot
   const ui = await $.ui.mount({ ...pane, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: /^Today \$/ }))?.text?.startsWith('Today $3.00')).toBe(true)
   await ui.unmount()
+})
+
+test('a limit that has reset stops showing its old figure, and a compaction shrinks the context shown', async ($, on) => {
+  // The engine keeps its last reading until the next request: 95% of a week that ends in ten minutes.
+  const reading = { tokens: 600_000, weekly: 95, resetsAt: NOW + 10 * 60_000 }
+  const { clock, toasts } = world(on, new Map(), {}, { usage: () => reading })
+  const summary = [{ role: 'user', text: 'What was done so far.', toolUses: [] }] as never
+  on('session.compact', () => ({ messages: summary, tokensBefore: 600_000, tokensAfter: 40_000 }))
+
+  await $.session.start({ cwd: '/work/app', surface: 'desktop', isInteractive: true })
+  await clock.advance(3_500)
+  const text = async () => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    const all = (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' ')
+    await ui.unmount()
+
+    return all
+  }
+  expect(/ctx 60% .*7d 95%/.test(await text())).toBe(true)
+
+  // The reset passes with no request made: the old 95% is gone, and a toast says why.
+  await clock.advance(11 * 60_000)
+  expect(/7d 0%/.test(await text())).toBe(true)
+  expect(toasts.filter(t => t.startsWith('Weekly limit has reset')).length).toBe(1)
+  // The engine's reading is still the old one a minute later: it stays reset, with no second toast.
+  await clock.advance(60_000)
+  expect(/7d 0%/.test(await text())).toBe(true)
+  expect(toasts.filter(t => t.startsWith('Weekly limit has reset')).length).toBe(1)
+
+  // A compaction: the context is what is left, at once.
+  await $.session.compact({ trigger: 'manual', messages: summary })
+  expect(/ctx 4% /.test(await text())).toBe(true)
+  // The engine still counts 600k until the next request: the bar keeps what the compaction left.
+  await clock.advance(20_000)
+  expect(/ctx 4% /.test(await text())).toBe(true)
+})
+
+test('a preflight check and a handoff wait for a yes before a model is called', async ($, on) => {
+  const { clock } = world(on, new Map())
+  const calls: string[] = []
+  on('model.complete', () => {
+    calls.push('complete')
+
+    return {
+      value: {
+        isAnswered: true as const,
+        text: JSON.stringify({ complexity: 'simple', effort: 'low', effortReason: 'a rename', plan: ['rename it'], steps: 2, outputTokens: 300, improved: 'Rename foo to bar in src/a.ts', questions: [], savings: '' }),
+        usage: { input_tokens: 500, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    }
+  })
+  on('model.fork', () => {
+    calls.push('fork')
+
+    return { value: { isAnswered: true as const, text: '# Handoff\n\nGoal: rename.', usage: { input_tokens: 10, output_tokens: 100, cache_read_input_tokens: 5_000, cache_creation_input_tokens: 0 } } }
+  })
+  on('session.messages', () => ({ value: [] }))
+  on('session.cwd', () => ({ value: '/work/app' }))
+  on('ui.close', () => ({ value: undefined }))
+
+  await $.session.start({ cwd: '/work/app', surface: 'desktop', isInteractive: true })
+  await clock.advance(3_500)
+
+  await $.command.run({ ...COMMAND, command: 'preflight', args: 'rename foo to bar' })
+  await clock.advance(10)
+  const pf = await $.ui.mount({ ...pane, requestId: 'usage-pilot-preflight', props: { ...pane.props, title: 'Preflight' }, surface: 'desktop' })
+  expect((await pf.find({ text: /^Check this prompt first\? .* about <?\$0\.\d+ at API prices/ })) !== undefined).toBe(true)
+  expect(calls).toEqual([])
+  await pf.press({ key: 'pf-confirm' })
+  await clock.advance(10)
+  expect(calls).toEqual(['complete'])
+  expect((await pf.find({ key: 'pf-send-improved' }))?.type).toBe('Button')
+  await pf.unmount()
+
+  await $.command.run({ ...COMMAND, command: 'handoff', args: 'the rename' })
+  await clock.advance(10)
+  const ho = await $.ui.mount({ ...pane, requestId: 'usage-pilot-handoff', props: { ...pane.props, title: 'Handoff' }, surface: 'desktop' })
+  expect((await ho.find({ text: /^Write a handoff of this chat\? .* Focus: the rename\.$/ })) !== undefined).toBe(true)
+  expect(calls).toEqual(['complete'])
+  await ho.press({ key: 'ho-confirm' })
+  await clock.advance(10)
+  expect(calls).toEqual(['complete', 'fork'])
+  expect((await ho.find({ key: 'ho-fresh' }))?.type).toBe('Button')
+  await ho.unmount()
+})
+
+test('with the question turned off a preflight check runs at once', { options: { confirmCalls: false } }, async ($, on) => {
+  const { clock } = world(on, new Map())
+  let calls = 0
+  on('model.complete', () => {
+    calls += 1
+
+    return { value: { isAnswered: false as const, reason: 'aborted' as const, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }
+  })
+  on('session.messages', () => ({ value: [] }))
+
+  await $.session.start({ cwd: '/work/app', surface: 'desktop', isInteractive: true })
+  await clock.advance(3_500)
+  await $.command.run({ ...COMMAND, command: 'preflight', args: 'rename foo to bar' })
+  await clock.advance(10)
+  expect(calls).toBe(1)
 })

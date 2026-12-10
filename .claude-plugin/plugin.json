@@ -1,6 +1,6 @@
 {
   "name": "usage-pilot",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Use Claude more efficiently: live limits and cache timer, cost per reply, what each of your devices used (computers, Cowork and cloud sessions), in-depth token and cost stats, keep-warm, preflight and auto effort, context breakdown and handoff to a fresh chat.",
   "author": {
     "name": "Schattiges"
@@ -73,6 +73,12 @@
       "title": "Model for preflight and auto effort",
       "description": "A cheap model that rates effort, plans and rewrites your prompt.",
       "default": "haiku"
+    },
+    "confirmCalls": {
+      "type": "boolean",
+      "title": "Ask before a preflight check or a handoff is sent",
+      "description": "Both call a model and cost tokens. With this on, the pane first shows about what the call costs and waits for your yes. Auto effort and keep-warm, which you turn on yourself, do not ask.",
+      "default": true
     },
     "expensiveTurnUsd": {
       "type": "number",

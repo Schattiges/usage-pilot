@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0
+
+### Added
+- **A question before a model is called.** A preflight check and a handoff first show about what they cost and wait for your yes. The setting *Ask before a preflight check or a handoff is sent* turns it off. Auto effort and keep-warm, which you turn on yourself, do not ask.
+- A new chat is told once when the folder's last chat left a handoff.
+- The Now tab says when its totals are this device alone, and how to see all of them.
+
+### Fixed
+- After a limit window reset, the bar kept its last reading (95% of a week that was over) until the next request. It now shows 0% from the reset on, and says so once.
+- After a compaction the context kept its old size until the next request.
+
 ## 1.1.0
 
 ### Added

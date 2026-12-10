@@ -30,7 +30,7 @@ import {
   ttlOf,
 } from './brain'
 import { basename, cleanPath, coldDur, dayKey, dur, monthKey, pct, shortDur, tok, usd, windowName, windowShort } from './fmt'
-import { costOf, EFFORTS, ratesFor, withWrites } from './pricing'
+import { contextCost, costOf, EFFORTS, ratesFor, withWrites } from './pricing'
 import {
   asCache,
   carryOver,
@@ -78,10 +78,10 @@ const devicesAtom = atom({ plugin: 'usage-pilot', key: 'devices' } as const, nul
   shape: 'devices-1',
 })
 const preflightAtom = atom({ plugin: 'usage-pilot', key: 'preflight' } as const, null as Preflight | null, {
-  shape: 'preflight-1',
+  shape: 'preflight-2',
 })
 const handoffAtom = atom({ plugin: 'usage-pilot', key: 'handoff' } as const, null as Handoff | null, {
-  shape: 'handoff-1',
+  shape: 'handoff-2',
 })
 const prefsAtom = atom({ plugin: 'usage-pilot', key: 'prefs' } as const, DEFAULT_PREFS, { shape: 'prefs-2' })
 const tabAtom = atom({ plugin: 'usage-pilot', key: 'tab' } as const, 'now')
@@ -107,7 +107,7 @@ const LINK_KEY = 'sync-link'
 /** The tool Claude reads the usage with where a person asks in words, as in Cowork. */
 const REPORT_TOOL = 'mcp__usage-pilot__usage_report'
 /** The version a device file names where the manifest cannot be read. */
-const VERSION = '1.1.0'
+const VERSION = '1.2.0'
 /** How much of a resumed chat's transcript is read for its last reply: the end of it. */
 const TAIL = 256 * 1024
 const CONTINUE = 'Continue this work from the handoff a previous chat wrote:\n\n'
@@ -168,11 +168,15 @@ type Actions = {
   tick(): Promise<void>
   startPreflight(text: string, files?: readonly PromptSubmitAttachment[]): Promise<void>
   retryPreflight(): Promise<void>
+  /** The person's yes to a preflight check or a handoff that waited for it. */
+  confirmPreflight(): Promise<void>
+  confirmHandoff(): Promise<void>
+  refreshUsage(): Promise<void>
   preflightFromComposer(): Promise<void>
   sendPreflight(which: 'mine' | 'improved'): Promise<void>
   editPreflight(which: 'mine' | 'improved'): Promise<void>
   cancelPreflight(): Promise<void>
-  startHandoff(focus?: string): Promise<void>
+  startHandoff(focus?: string, isConfirmed?: boolean): Promise<void>
   continueFresh(surface: RenderSurface): Promise<void>
   copyHandoff(surface: RenderSurface): Promise<void>
   insertHandoff(): Promise<void>
@@ -194,6 +198,7 @@ export const register: Register = (on, options) => {
     keepWarmMinutes: Math.max(0, Number(options.keepWarmMinutes ?? 60)),
     preflight: String(options.preflight ?? 'prefix'),
     helperModel: String(options.helperModel ?? 'haiku') || 'haiku',
+    confirmCalls: options.confirmCalls !== false,
     expensiveTurnUsd: Number(options.expensiveTurnUsd ?? 1),
     dailyBudgetUsd: Number(options.dailyBudgetUsd ?? 0),
     handoffAtPercent: Number(options.handoffAtPercent ?? 60),
@@ -217,6 +222,8 @@ export const register: Register = (on, options) => {
   let isTurnActive = false
   let bypassOnce = false
   let hasSuggestedHandoff = false
+  /** The context a compaction left, held until the next request: the engine's own count is the old one till then. */
+  let compacted: { tokens: number } | undefined
   let turn = { usd: 0, steps: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, startedAt: 0 }
   const alerted = new Set<string>()
 
@@ -227,19 +234,30 @@ export const register: Register = (on, options) => {
     sessionUsd: number | undefined,
     t: number,
   ): Live {
-    const rateLimits = limits.map(w => ({ kind: w.kind, percentUsed: w.percentUsed, resetsAt: w.resetsAt }))
+    // A reading from before a window's reset says nothing of the new window: the engine
+    // only learns the new figure with the next request, so until then it is 0%, not the old 95%.
+    const rateLimits = limits.map(w => {
+      const resets = w.resetsAt ? Date.parse(w.resetsAt) : NaN
+
+      return Number.isFinite(resets) && resets <= t
+        ? { kind: w.kind, percentUsed: 0 }
+        : { kind: w.kind, percentUsed: w.percentUsed, resetsAt: w.resetsAt }
+    })
     const samples = [
-      ...l.samples,
+      ...l.samples.filter(s => rateLimits.some(w => w.kind === s.kind && (w.resetsAt !== undefined || s.resetsAt === undefined))),
       ...rateLimits.map(w => ({ t, kind: w.kind, pct: w.percentUsed, resetsAt: w.resetsAt })),
     ]
       .filter(s => s.t > t - 3 * HOUR)
       .slice(-150)
 
+    const window = context.window || l.contextWindow
+    const held = compacted && window > 0 ? { tokens: compacted.tokens, percent: Math.round((compacted.tokens / window) * 100) } : undefined
+
     return {
       ...l,
-      contextTokens: context.tokens ?? l.contextTokens,
-      contextWindow: context.window || l.contextWindow,
-      contextPercent: context.percent ?? l.contextPercent,
+      contextTokens: held?.tokens ?? context.tokens ?? l.contextTokens,
+      contextWindow: window,
+      contextPercent: held?.percent ?? context.percent ?? l.contextPercent,
       rateLimits,
       samples,
       sessionUsd: sessionUsd ?? l.sessionUsd,
@@ -752,9 +770,27 @@ export const register: Register = (on, options) => {
       }
     }
 
+    /** Reads the limits and the context again: a window that reset, or a context a compaction shrank, shows at once. */
+    const refreshUsage = async (): Promise<void> => {
+      const t = await $.clock.now()
+      const before = await read($, liveAtom)
+      const u = await $.session.usage().catch(() => undefined)
+      const limits = u?.rateLimits ?? before.rateLimits
+      for (const w of before.rateLimits) {
+        const resets = w.resetsAt ? Date.parse(w.resetsAt) : NaN
+        const now = limits.find(x => x.kind === w.kind)
+        const isSameReading = !now || now.resetsAt === w.resetsAt
+        if (Number.isFinite(resets) && resets <= t && isSameReading && w.percentUsed > 0) {
+          $.ui.toast(`${windowName(w.kind)} has reset: the next request shows the new figure.`)
+        }
+      }
+      await update($, liveAtom, l => withUsage(l, u?.context ?? { window: l.contextWindow }, limits, u?.cost?.usd, t))
+    }
+
     const tick = async (): Promise<void> => {
       const t = await $.clock.now()
       await update($, nowAtom, () => t)
+      await refreshUsage()
       await keepWarm(t)
       await coolingCheck(t)
       if (t - lastScanAt > 10 * 60_000) later(runScan)
@@ -842,6 +878,16 @@ export const register: Register = (on, options) => {
     const startPreflight = async (text: string, files?: readonly PromptSubmitAttachment[]): Promise<void> => {
       const id = ++preflightSeq
       if (files?.length) attachments.set(id, files)
+      if (opt.confirmCalls) {
+        // The helper reads the prompt and the end of the conversation, and answers in about a page.
+        const askUsd = costOf(
+          { input_tokens: Math.ceil(text.length / 4) + 4_000, output_tokens: 1_200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          helperModelId,
+        )
+        await update($, preflightAtom, () => ({ id, text, status: 'confirm' as const, askUsd, chosenEffort: 'keep' }))
+        await $.ui.open({ id: PREFLIGHT, title: 'Preflight' })
+        return
+      }
       await update($, preflightAtom, () => ({ id, text, status: 'thinking' as const, chosenEffort: 'keep' }))
       await $.ui.open({ id: PREFLIGHT, title: 'Preflight' })
       await analyze(id, text)
@@ -879,8 +925,18 @@ export const register: Register = (on, options) => {
       return undefined
     }
 
-    const startHandoff = async (focus = ''): Promise<void> => {
+    const startHandoff = async (focus = '', isConfirmed = !opt.confirmCalls): Promise<void> => {
       const t = await $.clock.now()
+      if (!isConfirmed) {
+        // The fork reads the whole context, at the cache price while it is hot, and writes about a page.
+        const l = await read($, liveAtom)
+        const { rates } = ratesFor(l.model)
+        const ctx = contextCost(l.contextTokens ?? 0, l.model, ttlOf(l))
+        const askUsd = (cacheState(l, t).isWarm ? ctx.warm : ctx.cold) + (2_500 * rates.output) / 1e6
+        await update($, handoffAtom, () => ({ status: 'confirm' as const, askUsd, focus, at: t }))
+        await $.ui.open({ id: HANDOFF, title: 'Handoff' })
+        return
+      }
       await update($, handoffAtom, () => ({ status: 'writing' as const, at: t }))
       await $.ui.open({ id: HANDOFF, title: 'Handoff' })
       const prompt = HANDOFF_PROMPT + (focus ? `\n\nFocus especially on: ${focus}` : '')
@@ -978,6 +1034,17 @@ export const register: Register = (on, options) => {
       },
       tick,
       startPreflight,
+      confirmPreflight: async () => {
+        const p = await read($, preflightAtom)
+        if (!p || p.status !== 'confirm') return
+        await update($, preflightAtom, x => (x ? { ...x, status: 'thinking' as const } : x))
+        await analyze(p.id, p.text)
+      },
+      confirmHandoff: async () => {
+        const h = await read($, handoffAtom)
+        await startHandoff(h?.focus ?? '', true)
+      },
+      refreshUsage,
       retryPreflight: async () => {
         const p = await read($, preflightAtom)
         if (!p) return
@@ -1109,6 +1176,19 @@ export const register: Register = (on, options) => {
       // a new chat has no transcript yet
     }
 
+    // A new chat in a folder whose last chat left a handoff: say so, once.
+    try {
+      const cwd = await $.session.cwd()
+      const left = (await $.store.get(`handoff:${cwd}`)) as { at?: number; told?: boolean } | undefined
+      const isNewChat = (await read($, liveAtom)).lastRefreshAt === 0
+      if (left?.at && !left.told && isNewChat && t - left.at < 14 * 24 * HOUR) {
+        await $.store.set(`handoff:${cwd}`, { ...left, told: true })
+        $.ui.toast(`The last chat here left a handoff (${dur(t - left.at)} ago): /handoff-load puts it in the prompt.`)
+      }
+    } catch {
+      // no folder, or no store: nothing to say
+    }
+
     $.clock.every(15_000, () => {
       tick().catch(() => undefined)
     })
@@ -1123,6 +1203,7 @@ export const register: Register = (on, options) => {
     await act?.finish().catch(() => undefined)
     if (e.reason === 'clear') {
       hasSuggestedHandoff = false
+      compacted = undefined
       await update($, liveAtom, l => ({
         ...EMPTY_LIVE,
         model: l.model,
@@ -1136,6 +1217,18 @@ export const register: Register = (on, options) => {
     }
 
     return next(e)
+  })
+
+  // A compaction shrinks the context; the engine's own count follows only with the next request.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && !('skip' in result && result.skip)) {
+      const after = 'tokensAfter' in result ? result.tokensAfter : undefined
+      if (after !== undefined) compacted = { tokens: after }
+      await act?.refreshUsage().catch(() => undefined)
+    }
+
+    return result
   })
 
   on('session.measure', async ($, e, next) => {
@@ -1211,6 +1304,8 @@ export const register: Register = (on, options) => {
     const input =
       isMain && level && typeof e.effort === 'string' && e.effort !== level ? { ...e, effort: level as Level } : e
     const result = yield* next(input)
+    // A request went out: the engine counts the context anew from its answer.
+    if (isMain) compacted = undefined
     if (!result.usage) return result
     const usage = withWrites(result.usage)
     act?.ledgerAdd(usage, started)
@@ -1499,6 +1594,7 @@ export const register: Register = (on, options) => {
       send: which => act?.later(() => act?.sendPreflight(which) ?? Promise.resolve()),
       edit: which => act?.later(() => act?.editPreflight(which) ?? Promise.resolve()),
       setEffort: level => void update($, preflightAtom, x => (x ? { ...x, chosenEffort: level } : x)),
+      confirm: () => act?.later(() => act?.confirmPreflight() ?? Promise.resolve()),
       cancel: () => act?.later(() => act?.cancelPreflight() ?? Promise.resolve()),
       retry: () => act?.later(() => act?.retryPreflight() ?? Promise.resolve()),
     })
@@ -1515,7 +1611,8 @@ export const register: Register = (on, options) => {
       continueFresh: () => act?.later(() => act?.continueFresh(surface) ?? Promise.resolve()),
       copy: () => act?.later(() => act?.copyHandoff(surface) ?? Promise.resolve()),
       insert: () => act?.later(() => act?.insertHandoff() ?? Promise.resolve()),
-      regenerate: () => act?.later(() => act?.startHandoff() ?? Promise.resolve()),
+      regenerate: () => act?.later(() => act?.confirmHandoff() ?? Promise.resolve()),
+      confirm: () => act?.later(() => act?.confirmHandoff() ?? Promise.resolve()),
       close: () => act?.later(() => act?.closeHandoff() ?? Promise.resolve()),
     })
   })

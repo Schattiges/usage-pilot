@@ -552,12 +552,19 @@ function nowView(ui: UI, d: StatsData, act: StatsActions) {
       <Text bold>Totals</Text>
       {hist ? (
         <Text>
-          {`Today ${usd(hist.today.usd)} · this week ${usd(hist.week.usd)} · this month ${usd(hist.month.usd)} · all time ${usd(hist.total.usd)}`}
+          {`${isShared(d.devices) ? 'This device: today' : 'Today'} ${usd(hist.today.usd)} · this week ${usd(hist.week.usd)} · this month ${usd(hist.month.usd)} · all time ${usd(hist.total.usd)}`}
         </Text>
       ) : (
         <Text dimColor>{d.scanning || 'Reading your transcripts…'}</Text>
       )}
       {hist && hist.total.req > 0 && <Text dimColor>{trendLine(hist)}</Text>}
+      {hist && !everywhere && (
+        <Text dimColor>
+          {d.devices !== null && d.devices.target !== 'off'
+            ? 'These are this device alone: no other device has synced yet. Link each of them with the same token (Devices tab).'
+            : 'These are this device alone, so each device shows its own figures. Link them on the Devices tab to see the same totals everywhere.'}
+        </Text>
+      )}
       {everywhere && isShared(d.devices) && (
         <Text>
           {`All ${d.devices.rows.length} devices: today ${usd(everywhere.today.usd)} · this week ${usd(everywhere.week.usd)} · this month ${usd(everywhere.month.usd)} · all time ${usd(everywhere.total.usd)}`}
@@ -603,6 +610,8 @@ export type PreflightActions = {
   send(which: 'mine' | 'improved'): void
   edit(which: 'mine' | 'improved'): void
   setEffort(level: string): void
+  /** Yes to the check itself, where it waits to be asked. */
+  confirm(): void
   cancel(): void
   retry(): void
 }
@@ -622,6 +631,19 @@ export function preflightView(ui: UI, p: Preflight, live: Live, now: number, act
     <Box flexDirection="column" rowGap={1}>
       <Text dimColor>Your prompt</Text>
       <Text>{p.text.length > 600 ? p.text.slice(0, 600) + '…' : p.text}</Text>
+      {p.status === 'confirm' && (
+        <Box flexDirection="column" rowGap={1}>
+          <Text>
+            {`Check this prompt first? A cheap model reads it and the recent conversation: about ${usd(p.askUsd)} at API prices. Nothing is sent until you say so.`}
+          </Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            <Button key="pf-confirm" label="Check it" variant="primary" onPress={() => act.confirm()} />
+            <Button key="pf-send-mine" label="Send as written" onPress={() => act.send('mine')} />
+            <Button key="pf-edit-mine" label="Back to the prompt box" onPress={() => act.edit('mine')} />
+            <Button key="pf-cancel" label="Cancel" role="dismiss" onPress={() => act.cancel()} />
+          </Box>
+        </Box>
+      )}
       {p.status === 'thinking' && <Progress label="Checking effort, plan, cost and a clearer prompt…" />}
       {p.status === 'error' && <Text color="error">{`Preflight failed: ${p.error ?? 'no answer'}. You can still send as written.`}</Text>}
       {p.status === 'ready' && (
@@ -663,7 +685,7 @@ export function preflightView(ui: UI, p: Preflight, live: Live, now: number, act
           )}
         </Box>
       )}
-      <Select
+      {p.status !== 'confirm' && <Select
         key="pf-effort"
         label="Effort for this send"
         value={p.chosenEffort}
@@ -672,13 +694,13 @@ export function preflightView(ui: UI, p: Preflight, live: Live, now: number, act
           ...EFFORTS.map(level => ({ value: level, label: level === p.effort ? `${level} (suggested)` : level })),
         ]}
         onSelect={value => act.setEffort(value)}
-      />
+      />}
       {changesEffort && (
         <Text dimColor>
           {`Applies to this turn only. On models without per-message effort a change restarts the cache once (≈ ${usd(cold.cold)}).`}
         </Text>
       )}
-      <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+      {p.status !== 'confirm' && <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
         {p.improved && (
           <Button key="pf-send-improved" label="Send improved" variant="primary" onPress={() => act.send('improved')} />
         )}
@@ -692,7 +714,7 @@ export function preflightView(ui: UI, p: Preflight, live: Live, now: number, act
         <Button key="pf-edit-mine" label="Edit mine" onPress={() => act.edit('mine')} />
         {p.status === 'error' && <Button key="pf-retry" label="Retry" onPress={() => act.retry()} />}
         <Button key="pf-cancel" label="Cancel" role="dismiss" onPress={() => act.cancel()} />
-      </Box>
+      </Box>}
       {p.helperUsd !== undefined && <Text dimColor>{`This check cost ${usd(p.helperUsd)}.`}</Text>}
     </Box>
   )
@@ -705,6 +727,8 @@ export type HandoffActions = {
   copy(): void
   insert(): void
   regenerate(): void
+  /** Yes to writing it, where it waits to be asked. */
+  confirm(): void
   close(): void
 }
 
@@ -713,6 +737,18 @@ export function handoffView(ui: UI, doc: Handoff, act: HandoffActions) {
 
   return (
     <Box flexDirection="column" rowGap={1}>
+      {doc.status === 'confirm' && (
+        <Box flexDirection="column" rowGap={1}>
+          <Text>
+            {`Write a handoff of this chat? A copy of the chat reads its whole context and writes the brief: about ${usd(doc.askUsd)} at API prices.` +
+              (doc.focus ? ` Focus: ${doc.focus}.` : '')}
+          </Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            <Button key="ho-confirm" label="Write it" variant="primary" onPress={() => act.confirm()} />
+            <Button key="ho-close" label="Cancel" role="dismiss" onPress={() => act.close()} />
+          </Box>
+        </Box>
+      )}
       {doc.status === 'writing' && <Progress label="Writing the handoff from this chat (reads the cached context)…" />}
       {doc.status === 'error' && <Text color="error">{`Handoff failed: ${doc.error ?? 'no answer'}`}</Text>}
       {doc.status === 'ready' && (
